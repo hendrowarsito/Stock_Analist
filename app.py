@@ -11,8 +11,17 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import html as _html
 
+import importlib
+
 import health
-from portfolio import HOLDINGS, AVERAGE_COST
+import portfolio
+
+# Streamlit reruns app.py on every interaction but keeps imported local modules in
+# memory, so after a redeploy an old health.py/portfolio.py could still be loaded
+# (→ AttributeError on new names). Reloading them is cheap and keeps them in sync.
+health = importlib.reload(health)
+portfolio = importlib.reload(portfolio)
+HOLDINGS, AVERAGE_COST = portfolio.HOLDINGS, portfolio.AVERAGE_COST
 
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
