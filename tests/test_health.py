@@ -157,3 +157,7 @@ def test_growth_company_with_slowing_growth_and_worsening_burn_is_red():
 
 def test_profitable_company_is_mature_stage():
     assert health.assess("GOOD", healthy()).stage == "mature"
+
+
+def test_unprofitable_slow_grower_is_stalled():
+    assert health.assess("BAD", broken()).stage == "stalled"

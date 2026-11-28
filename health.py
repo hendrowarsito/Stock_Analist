@@ -67,12 +67,13 @@ class Check:
 class HealthReport:
     ticker: str
     checks: list[Check] = field(default_factory=list)
-    stage: str = "mature"        # "growth" | "mature"
+    stage: str = "mature"        # "growth" | "mature" | "stalled"
     stage_reason: str = ""
 
     @property
     def stage_label(self) -> str:
-        return "🚀 Fase Growth" if self.stage == "growth" else "🏛️ Mapan/Profitable"
+        return {"growth": "🚀 Fase Growth",
+                "stalled": "🐢 Rugi, growth lambat"}.get(self.stage, "🏛️ Mapan/Profitable")
 
     @property
     def n_red(self) -> int:
@@ -461,16 +462,20 @@ def classify_stage(rev_q, rev_a, fcf_ttm, ni_ttm) -> tuple[str, str]:
         return "growth", (f"belum profitable/FCF negatif, revenue tumbuh {fast:.0f}% — "
                           "dinilai dari kecukupan growth & tren burn, bukan dari FCF negatif.")
     if unprofitable:
-        return "mature", ("belum profitable dan growth < 20% — tidak memenuhi syarat fase growth, "
+        return "stalled", ("belum profitable dan growth < 20% — tidak memenuhi syarat fase growth, "
                           "jadi FCF/laba negatif dihitung sebagai kelemahan.")
     return "mature", "profitable — dinilai dengan standar perusahaan mapan."
 
 
 # ── Main entry points ─────────────────────────────────────────────────────────
-def fetch_raw(ticker: str) -> dict:
-    """Fetch all statements needed for the health check (network)."""
-    import yfinance as yf
-    tk = yf.Ticker(ticker)
+def fetch_raw(ticker: str, tk=None) -> dict:
+    """Fetch all statements needed for the health check (network).
+
+    Pass an existing yf.Ticker as `tk` to reuse statements it already downloaded.
+    """
+    if tk is None:
+        import yfinance as yf
+        tk = yf.Ticker(ticker)
     raw = {}
     for key, attr in [
         ("inc_q", "quarterly_income_stmt"), ("inc_a", "income_stmt"),

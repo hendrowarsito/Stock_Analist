@@ -37,7 +37,10 @@ Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
 - **Fase perusahaan otomatis**: 🚀 *Fase Growth* (FCF/laba negatif tapi revenue tumbuh ≥ 20%) dinilai
   dari kecukupan growth (≥ 25% YoY sehat, < 15% merah), ekspektasi growth analis, tren cash burn &
   kerugian (harus mengecil), dilusi (batas 5%/10%) dan cash runway — bukan dihukum karena FCF negatif.
-  🏛️ *Mapan* dinilai dengan standar profitabilitas biasa.
+  🏛️ *Mapan* dinilai dengan standar profitabilitas biasa; 🐢 *Rugi, growth lambat* (rugi & growth < 20%)
+  dinilai dengan standar mapan sehingga FCF/laba negatif dihitung sebagai kelemahan.
+- **WMA Scanner** juga menampilkan kolom Health, Sinyal DCA, Fase & Isu Fundamental, filter ⑤ Fundamental
+  Health, dan peringatan *value trap* untuk saham di entry zone yang fundamentalnya rusak.
 - **Sinyal DCA**: menggabungkan kesehatan fundamental dengan penurunan harga
   (drawdown dari high 52 minggu, posisi vs MA200, return 1 bulan).
   🟢🟢 DCA Agresif · 🟢 Zona DCA · 🟡 DCA hati-hati · ⚪ DCA rutin · ⛔ Stop DCA.

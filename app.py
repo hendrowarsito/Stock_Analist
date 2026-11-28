@@ -408,7 +408,20 @@ if page == "WMA Scanner":
             help="Rev Growth YoY (%) + FCF Margin (%) ≥ nilai ini. Benchmark SaaS = 40. Set 0 untuk skip."
         )
 
+    fc4, fc5 = st.columns([1, 2])
+    with fc4:
+        health_mode = st.selectbox(
+            "⑤ Fundamental Health",
+            options=["Semua (no filter)", "Exclude 🔴 Rusak", "Hanya 🟢 Sehat"],
+            help="Hasil cek kesehatan fundamental (sama dengan Health Monitor di halaman Portfolio). "
+                 "Saham 🚀 Fase Growth dinilai dari kecukupan growth & tren burn, bukan FCF negatif."
+        )
+    with fc5:
+        st.caption("🩺 Setiap saham juga dicek kesehatan fundamentalnya (revenue, margin, FCF/burn, "
+                   "dilusi, utang/runway, revisi estimasi) — scan sedikit lebih lama.")
+
     active_filters = []
+    if health_mode != "Semua (no filter)":      active_filters.append(health_mode)
     if min_cagr > 0:                            active_filters.append(f"CAGR ≥ {min_cagr:.0f}%")
     if cash_debt_mode != "Semua (no filter)":   active_filters.append(cash_debt_mode)
     if min_rule40 > 0:                          active_filters.append(f"Rule of 40 ≥ {min_rule40:.0f}")
@@ -698,8 +711,20 @@ if page == "WMA Scanner":
                 except Exception:
                     pass
 
+            # ── ⑤ Fundamental health (reuses statements already fetched by tk) ──
+            try:
+                h_rep = health.assess(t, health.fetch_raw(t, tk))
+            except Exception:
+                h_rep = health.HealthReport(t)
+            dca_sig, dca_why = health.dca_signal(h_rep, health.price_signal(daily["Close"]))
+
             all_results.append({
                 "Ticker":             t,
+                "Health":             h_rep.overall,
+                "Fase":               h_rep.stage_label,
+                "Isu Fundamental":    " · ".join(f"{c.icon} {c.name}" for c in h_rep.issues[:3]) or "–",
+                "Sinyal DCA":         dca_sig,
+                "Health Detail":      h_rep.to_text(),
                 "Price":              price,
                 "Daily WMA200":       d_wma,
                 "Weekly WMA200":      w_wma,
@@ -769,6 +794,10 @@ if page == "WMA Scanner":
                     df = df[df["Cash/Debt"].apply(
                         lambda x: x >= 2.0 if pd.notna(x) else False
                     )]
+                if health_mode == "Exclude 🔴 Rusak" and "Health" in df.columns:
+                    df = df[df["Health"] != "red"]
+                elif health_mode == "Hanya 🟢 Sehat" and "Health" in df.columns:
+                    df = df[df["Health"] == "ok"]
                 if min_rule40 > 0 and "R40 (Q)" in df.columns:
                     df = df[df["R40 (Q)"].apply(
                         lambda x: x >= min_rule40 if pd.notna(x) else False
@@ -826,8 +855,11 @@ if page == "WMA Scanner":
                 df["Market Cap"]         = df["Market Cap"].apply(
                     lambda x: f"${x/1e9:.1f}B" if x > 0 else "–"
                 )
+                if "Health" in df.columns:
+                    df["Health"] = df["Health"].map(
+                        lambda x: health.OVERALL_LABEL.get(x, "–").split(" — ")[0])
                 cols_show = [
-                    "Ticker", "Status", "Price",
+                    "Ticker", "Status", "Health", "Sinyal DCA", "Fase", "Isu Fundamental", "Price",
                     "vs Daily (%)", "vs Weekly (%)", "Zone Depth (%)",
                     "Rev CAGR (%)", "Rev Growth Q (%)", "Decel",
                     "Cash/Debt",
@@ -886,6 +918,14 @@ if page == "WMA Scanner":
                     styled = styled.map(color_cash_debt, subset=["Cash/Debt"])
                 if "Decel" in df_display.columns:
                     styled = styled.map(color_decel, subset=["Decel"])
+                def color_health(val):
+                    v = str(val)
+                    if v.startswith("🔴"): return "background:#fff1f2;color:#dc2626;font-weight:700"
+                    if v.startswith("🟡"): return "background:#fffbeb;color:#b45309;font-weight:700"
+                    if v.startswith("🟢"): return "background:#f0fdf4;color:#16a34a;font-weight:700"
+                    return "color:#94a3b8"
+                if "Health" in df_display.columns:
+                    styled = styled.map(color_health, subset=["Health"])
                 return styled
 
             # ── Quadrant chart ────────────────────────────────────────────────
@@ -1036,6 +1076,15 @@ if page == "WMA Scanner":
                 else:
                     st.success(f"**{len(df_zone_disp)} saham** lulus semua kriteria: {filter_label}")
                     st.dataframe(style_table(df_zone_disp), use_container_width=True, hide_index=True)
+                    _rusak = df_filtered_raw[df_filtered_raw["Health"] == "red"]["Ticker"].tolist()
+                    if _rusak:
+                        st.warning("🚨 Masuk entry zone tapi **fundamental rusak**: "
+                                   + ", ".join(f"**{x}**" for x in _rusak)
+                                   + " — harga murah bisa jadi karena bisnisnya memburuk (value trap).")
+                    with st.expander("🩺 Detail cek fundamental saham di entry zone"):
+                        for _, _r in df_filtered_raw.iterrows():
+                            st.markdown(f"**{_r['Ticker']}**")
+                            st.code(_r["Health Detail"], language="text")
                     st.markdown("""
 <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px 16px;margin-top:8px;font-size:12px;color:#475569;line-height:1.8">
 <b>📖 Cara baca kolom:</b><br>
@@ -1044,6 +1093,9 @@ if page == "WMA Scanner":
 <b>Rev CAGR (%)</b> = CAGR revenue tahunan (multi-year, dari annual income stmt) &nbsp;·&nbsp;
 <b>Rev Growth Q (%)</b> = YoY pertumbuhan revenue quarterly terbaru (TTM vs TTM-4Q, atau Q vs Q-4) &nbsp;·&nbsp;
 <b>⚠️ Decel</b> = Rev Growth Q &lt; 50% dari CAGR (pertumbuhan melambat signifikan) &nbsp;·&nbsp;
+<b>Health</b> = cek kesehatan fundamental 🟢 Sehat · 🟡 Waspada · 🔴 Rusak (value trap?) &nbsp;·&nbsp;
+<b>Sinyal DCA</b> = gabungan health + penurunan harga &nbsp;·&nbsp;
+<b>Fase</b> = 🚀 Growth (dinilai dari kecukupan growth & tren burn) / 🏛️ Mapan &nbsp;·&nbsp;
 <b>Cash/Debt</b> = rasio kas terhadap total utang
 <span style="color:#16a34a;font-weight:700">≥ 2× 🟢</span> &nbsp;
 <span style="color:#d97706;font-weight:700">≥ 1× 🟡</span> &nbsp;
