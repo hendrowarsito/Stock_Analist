@@ -204,7 +204,8 @@ def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
 # ── Fundamental Health (long-term thesis monitor) ─────────────────────────────
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
-def get_health(ticker: str) -> health.HealthReport:
+def get_health(ticker: str, rules: str = health.RULES_VERSION) -> health.HealthReport:
+    # `rules` is part of the cache key → cached results are dropped when health.py rules change
     return health.run_health_check(ticker)
 
 
@@ -836,6 +837,7 @@ if page == "WMA Scanner":
             all_results.append({
                 "Ticker":             t,
                 "Health":             h_rep.overall,
+                "Health Label":       h_rep.label.split(" — ")[0],
                 "Fase":               h_rep.stage_label,
                 "Isu Fundamental":    " · ".join(f"{c.icon} {c.name}" for c in h_rep.issues[:3]) or "–",
                 "Sinyal DCA":         dca_sig,
@@ -971,8 +973,7 @@ if page == "WMA Scanner":
                     lambda x: f"${x/1e9:.1f}B" if x > 0 else "–"
                 )
                 if "Health" in df.columns:
-                    df["Health"] = df["Health"].map(
-                        lambda x: health.OVERALL_LABEL.get(x, "–").split(" — ")[0])
+                    df["Health"] = df["Health Label"] if "Health Label" in df.columns else df["Health"]
                 cols_show = [
                     "Ticker", "Status", "Health", "Sinyal DCA", "Fase", "Isu Fundamental", "Price",
                     "vs Daily (%)", "vs Weekly (%)", "Zone Depth (%)",
@@ -1036,7 +1037,7 @@ if page == "WMA Scanner":
                 def color_health(val):
                     v = str(val)
                     if v.startswith("🔴"): return "background:#fff1f2;color:#dc2626;font-weight:700"
-                    if v.startswith("🟡"): return "background:#fffbeb;color:#b45309;font-weight:700"
+                    if v.startswith("🟡") or v.startswith("🟠"): return "background:#fffbeb;color:#b45309;font-weight:700"
                     if v.startswith("🟢"): return "background:#f0fdf4;color:#16a34a;font-weight:700"
                     return "color:#94a3b8"
                 if "Health" in df_display.columns:
@@ -1249,11 +1250,14 @@ if not ticker:
     st.markdown("## 🩺 Fundamental Health Monitor")
     st.caption("Memantau kesehatan bisnis, bukan fluktuasi harga · refresh tiap 6 jam · "
                "🚀 Fase Growth dinilai dari kecukupan growth & tren burn, bukan FCF negatif.")
+    if st.button("🔄 Refresh data fundamental", help="Ambil ulang laporan keuangan & harga (abaikan cache 6 jam)"):
+        get_health.clear()
+        get_price_signal.clear()
     with st.spinner("🩺 Memeriksa fundamental holdings..."):
         health_reports = {}
         for _t in HOLDINGS:
             try:
-                health_reports[_t] = get_health(_t)
+                health_reports[_t] = get_health(_t, health.RULES_VERSION)
             except Exception as _e:
                 health_reports[_t] = health.HealthReport(_t)
 
@@ -1278,9 +1282,15 @@ if not ticker:
         ui_banner("red", "🚨 Fundamental rusak — tinjau ulang tesis",
                   "Bukan berarti harus jual, tapi wajib dicek apakah isunya sementara atau permanen.",
                   _by["red"])
-    if _by["warn"]:
+    _heavy = [r.ticker for r in health_reports.values()
+              if r.overall == "warn" and r.n_warn >= health.HEAVY_WARN]
+    _light = [t for t in _by["warn"] if t not in _heavy]
+    if _heavy:
+        ui_banner("warn", "🟠 Waspada berat — beberapa tanda pelemahan sekaligus",
+                  "Belum ada cek merah, tapi pelemahan terjadi di banyak sisi. Cek ulang tesis.", _heavy)
+    if _light:
         ui_banner("warn", "⚠️ Waspada — tanda awal pelemahan",
-                  "Pantau laporan earnings berikutnya.", _by["warn"])
+                  "Pantau laporan earnings berikutnya.", _light)
     if _by["na"]:
         ui_banner("na", "⚪ Data fundamental tidak tersedia", "Status belum bisa dinilai.", _by["na"])
 
@@ -2008,7 +2018,7 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
     chg       = (price - prev) / prev * 100
     ctx       = build_context(ticker, info, hist, news)
     try:
-        health_rep = get_health(ticker)
+        health_rep = get_health(ticker, health.RULES_VERSION)
     except Exception:
         health_rep = health.HealthReport(ticker)
     ctx += "\n" + health_rep.to_text() + "\n"

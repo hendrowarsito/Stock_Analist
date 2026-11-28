@@ -43,6 +43,11 @@ GROWTH_RED = 15           # growth company: < 15% YoY = growth no longer justifi
 FLAT_BAND = 2             # |YoY| < 2% is treated as flat, not a decline
 
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
+# Bump whenever check logic/thresholds change: the app uses it as part of the cache key
+RULES_VERSION = "2026-11-28.3"
+
+HEAVY_WARN = 3            # ≥ this many 🟡 (and no 🔴) → "Waspada berat"
+
 OVERALL_LABEL = {
     "red":  "🔴 Fundamental Rusak — tinjau ulang tesis",
     "warn": "🟡 Waspada — pantau earnings berikutnya",
@@ -92,7 +97,7 @@ class HealthReport:
     def overall(self) -> str:
         if self.n_valid < 3:
             return "na"
-        if self.n_red >= 1 or self.n_warn >= 3:
+        if self.n_red >= 1:          # only a real 🔴 check makes the thesis "broken"
             return "red"
         if self.n_warn >= 1:
             return "warn"
@@ -100,6 +105,8 @@ class HealthReport:
 
     @property
     def label(self) -> str:
+        if self.overall == "warn" and self.n_warn >= HEAVY_WARN:
+            return f"🟠 Waspada berat — {self.n_warn} tanda pelemahan sekaligus, cek ulang tesis"
         return OVERALL_LABEL[self.overall]
 
     @property

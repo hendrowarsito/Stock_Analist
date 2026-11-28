@@ -209,3 +209,13 @@ def test_tiny_base_hypergrowth_not_flagged_as_collapse():
     assert c["Perlambatan Growth"].status == "ok", c["Perlambatan Growth"]
     assert c["Tren Rugi Operasi (Op. Margin)"].status == "ok", c["Tren Rugi Operasi (Op. Margin)"]
     assert "Operating Margin" not in c           # vs-average check skipped for growth stage
+
+
+def test_three_warnings_without_red_is_heavy_warn_not_broken():
+    rep = health.HealthReport("W", checks=[health.Check(f"c{i}", "warn", "", "") for i in range(3)]
+                              + [health.Check("ok", "ok", "", "")])
+    assert rep.overall == "warn"
+    assert rep.label.startswith("🟠 Waspada berat")
+    one_red = health.HealthReport("R", checks=[health.Check("r", "red", "", ""),
+                                               health.Check("a", "ok", "", ""), health.Check("b", "ok", "", "")])
+    assert one_red.overall == "red"
