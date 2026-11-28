@@ -1,0 +1,113 @@
+"""Offline tests for health.py using synthetic yfinance-shaped frames
+(rows = line items, columns = period dates newest-first, like yfinance)."""
+import sys, pathlib
+import pandas as pd
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import health  # noqa: E402
+
+
+def frame(rows: dict, freq: str) -> pd.DataFrame:
+    n = len(next(iter(rows.values())))
+    dates = pd.date_range("2021-03-31", periods=n, freq=freq)
+    df = pd.DataFrame(rows, index=dates).T
+    return df[df.columns[::-1]]          # newest first, like yfinance
+
+
+def make_raw(rev_q, gp_q, oi_q, ni_q, fcf_q, shares_q, cash, debt, ar_q,
+             rev_a, gp_a, oi_a, ni_a, fcf_a, eps_now=10.0, eps_90=10.0):
+    nq = len(rev_q)
+    inc_q = frame({"Total Revenue": rev_q, "Gross Profit": gp_q, "Operating Income": oi_q,
+                   "EBIT": oi_q, "EBITDA": [x * 1.2 for x in oi_q], "Net Income": ni_q,
+                   "Interest Expense": [5e7] * nq}, "QE")
+    inc_a = frame({"Total Revenue": rev_a, "Gross Profit": gp_a, "Operating Income": oi_a,
+                   "Net Income": ni_a}, "YE")
+    bs_q = frame({"Ordinary Shares Number": shares_q, "Accounts Receivable": ar_q,
+                  "Cash Cash Equivalents And Short Term Investments": [cash] * nq,
+                  "Total Debt": [debt] * nq}, "QE")
+    cf_q = frame({"Free Cash Flow": fcf_q}, "QE")
+    cf_a = frame({"Free Cash Flow": fcf_a}, "YE")
+    eps = pd.DataFrame({"current": [eps_now], "90daysAgo": [eps_90]}, index=["+1y"])
+    return dict(inc_q=inc_q, inc_a=inc_a, bs_q=bs_q, bs_a=None, cf_q=cf_q, cf_a=cf_a,
+                eps_trend=eps)
+
+
+def healthy():
+    rev_q = [100, 105, 110, 115, 120, 126, 132, 138]
+    return make_raw(
+        rev_q=[x * 1e7 for x in rev_q], gp_q=[x * 0.7e7 for x in rev_q],
+        oi_q=[x * 0.25e7 for x in rev_q], ni_q=[x * 0.2e7 for x in rev_q],
+        fcf_q=[x * 0.22e7 for x in rev_q], shares_q=[1e9] * 8,
+        cash=5e9, debt=1e9, ar_q=[x * 0.1e7 for x in rev_q],
+        rev_a=[3e9, 3.6e9, 4.3e9, 5.1e9], gp_a=[2.1e9, 2.52e9, 3.01e9, 3.57e9],
+        oi_a=[0.75e9, 0.9e9, 1.07e9, 1.27e9], ni_a=[0.6e9, 0.7e9, 0.85e9, 1.0e9],
+        fcf_a=[0.6e9, 0.8e9, 0.9e9, 1.1e9], eps_now=11, eps_90=10)
+
+
+def broken():
+    rev_q = [130, 132, 128, 125, 118, 112, 105, 98]    # shrinking
+    gp = [0.70, 0.70, 0.68, 0.66, 0.60, 0.57, 0.55, 0.52]
+    return make_raw(
+        rev_q=[x * 1e7 for x in rev_q], gp_q=[r * g * 1e7 for r, g in zip(rev_q, gp)],
+        oi_q=[x * 0.02e7 for x in rev_q], ni_q=[-1e8] * 8,
+        fcf_q=[-2e8] * 8, shares_q=[1e9, 1.02e9, 1.04e9, 1.06e9, 1.08e9, 1.10e9, 1.13e9, 1.16e9],
+        cash=1e9, debt=3e9, ar_q=[x * 0.1e7 * (1 + i * 0.15) for i, x in enumerate(rev_q)],
+        rev_a=[3.5e9, 4.5e9, 5.2e9, 4.6e9], gp_a=[2.45e9, 3.15e9, 3.6e9, 2.8e9],
+        oi_a=[0.7e9, 0.9e9, 0.8e9, 0.1e9], ni_a=[0.5e9, 0.6e9, 0.3e9, -0.4e9],
+        fcf_a=[0.6e9, 0.7e9, 0.2e9, -0.8e9], eps_now=0.5, eps_90=1.0)
+
+
+def by_name(rep):
+    return {c.name: c for c in rep.checks}
+
+
+def test_healthy_company_is_green():
+    rep = health.assess("GOOD", healthy())
+    assert rep.overall == "ok", rep.to_text()
+    assert rep.n_red == 0 and rep.n_warn == 0
+
+
+def test_broken_company_is_red_with_expected_flags():
+    rep = health.assess("BAD", broken())
+    c = by_name(rep)
+    assert rep.overall == "red"
+    assert c["Pertumbuhan Revenue"].status == "red"
+    assert c["Gross Margin"].status == "red"
+    assert c["Free Cash Flow"].status == "red"
+    assert c["Laba Bersih"].status == "red"
+    assert c["Dilusi Saham"].status == "red"
+    assert c["Revisi Estimasi EPS (Analis)"].status == "red"
+    assert c["Kualitas Revenue (Piutang)"].status in ("warn", "red")
+    assert c["Utang & Likuiditas"].status in ("warn", "red")
+
+
+def test_empty_data_is_na_not_crash():
+    rep = health.assess("NONE", {})
+    assert rep.overall == "na"
+    assert all(c.status == "na" for c in rep.checks)
+
+
+def test_duplicate_row_labels_handled():
+    raw = healthy()
+    inc = raw["inc_q"]
+    raw["inc_q"] = pd.concat([inc, inc.loc[["Total Revenue"]]])
+    rep = health.assess("DUP", raw)
+    assert by_name(rep)["Pertumbuhan Revenue"].status == "ok"
+
+
+def _close(path):
+    import numpy as np
+    return pd.Series(np.array(path, dtype=float))
+
+
+def test_dca_signals():
+    good = health.assess("GOOD", healthy())
+    bad = health.assess("BAD", broken())
+    up = _close([100 + i * 0.2 for i in range(260)])                    # steady uptrend
+    crash = _close([100 + i * 0.2 for i in range(230)] + [146 - i * 2 for i in range(30)])
+    p_up, p_crash = health.price_signal(up), health.price_signal(crash)
+    assert p_crash.drawdown < -30
+    assert health.dca_signal(good, p_up)[0] == health.DCA_NORMAL
+    assert health.dca_signal(good, p_crash)[0] == health.DCA_STRONG
+    assert health.dca_signal(bad, p_crash)[0] == health.DCA_STOP
+    assert health.dca_signal(good, health.price_signal(None))[0] == health.DCA_NA

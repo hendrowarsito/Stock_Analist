@@ -11,6 +11,9 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import html as _html
 
+import health
+from portfolio import HOLDINGS, AVERAGE_COST
+
 # ── Page config ───────────────────────────────────────────────────────────────
 st.set_page_config(
     page_title="US Stock Analyzer – Multi-Agent",
@@ -168,6 +171,27 @@ def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+# ── Fundamental Health (long-term thesis monitor) ─────────────────────────────
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def get_health(ticker: str) -> health.HealthReport:
+    return health.run_health_check(ticker)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_price_signal(ticker: str) -> health.PriceSignal:
+    try:
+        close = yf.Ticker(ticker).history(period="1y", interval="1d")["Close"]
+    except Exception:
+        close = None
+    return health.price_signal(close)
+
+
+def render_health_detail(rep: health.HealthReport):
+    rows = [{"": c.icon, "Cek": c.name, "Nilai": c.value, "Keterangan": c.detail}
+            for c in rep.checks]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.markdown("## ⚙️ Configuration")
@@ -184,30 +208,7 @@ with st.sidebar:
     st.markdown("---")
     st.markdown("### 💼 My Positions")
 
-    HOLDINGS = {
-        "AMD":  3.701284677,
-        "DUOL": 13.562294282,
-        "TSLA": 4.177292654,
-        "HIMS": 39.76698875,
-        "PLTR": 8.755586634,
-        "NVDA": 4.488739476,
-        "MSFT": 0.718677631,
-        "IBRX": 25.732694913,
-        "NOW":  0.939990522,
-    }
-
-    # Average cost per share (derived from Robinhood cost basis data)
-    AVERAGE_COST = {
-        "AMD":  190.78,
-        "DUOL": 133.71,
-        "TSLA": 402.41,
-        "HIMS": 34.44,
-        "PLTR": 148.25,
-        "NVDA": 159.61,
-        "MSFT": 416.19,
-        "IBRX": 7.75,
-        "NOW":  132.80,
-    }
+    # HOLDINGS / AVERAGE_COST are defined in portfolio.py
 
     @st.cache_data(ttl=300)
     def fetch_portfolio_prices(tickers):
@@ -1077,6 +1078,74 @@ st.markdown("*Powered by Claude · 7-Agent Debate Framework*")
 ticker = manual_ticker if manual_ticker else (selected_ticker or "")
 
 if not ticker:
+    # ── Fundamental Health Monitor (long-term holdings) ─────────────────────
+    st.markdown("## 🩺 Fundamental Health Monitor")
+    st.caption("Portofolio jangka panjang (10+ tahun): yang dipantau adalah kesehatan bisnis, "
+               "bukan fluktuasi harga. Data laporan keuangan di-refresh tiap 6 jam.")
+    with st.spinner("🩺 Memeriksa fundamental holdings..."):
+        health_reports = {}
+        for _t in HOLDINGS:
+            try:
+                health_reports[_t] = get_health(_t)
+            except Exception as _e:
+                health_reports[_t] = health.HealthReport(_t)
+
+    _red  = [r for r in health_reports.values() if r.overall == "red"]
+    _warn = [r for r in health_reports.values() if r.overall == "warn"]
+    if _red:
+        st.error("🚨 **Fundamental rusak terdeteksi:** "
+                 + ", ".join(f"**{r.ticker}**" for r in _red)
+                 + " — tinjau ulang tesis investasi (bukan berarti harus jual, tapi wajib dicek).")
+    if _warn:
+        st.warning("⚠️ **Waspada:** " + ", ".join(f"**{r.ticker}**" for r in _warn)
+                   + " — ada tanda awal pelemahan, pantau earnings berikutnya.")
+    _na = [r for r in health_reports.values() if r.overall == "na"]
+    if _na:
+        st.warning("⚪ Data fundamental tidak bisa diambil untuk: "
+                   + ", ".join(f"**{r.ticker}**" for r in _na)
+                   + " — status kesehatan belum bisa dinilai.")
+    if not _red and not _warn and len(_na) < len(health_reports):
+        st.success("✅ Holdings lainnya tidak menunjukkan tanda kerusakan fundamental.")
+
+    _order = {"red": 0, "warn": 1, "na": 2, "ok": 3}
+
+    # ── 🛒 DCA signal: fundamental sehat + harga turun ───────────────────────
+    st.markdown("### 🛒 Sinyal DCA — fundamental sehat, harga sedang turun")
+    _dca_rows = []
+    for r in health_reports.values():
+        px = get_price_signal(r.ticker)
+        sig, why = health.dca_signal(r, px)
+        _dca_rows.append({
+            "Ticker": r.ticker,
+            "Sinyal DCA": sig,
+            "Fundamental": r.label.split(" — ")[0],
+            "Dari High 52w": f"{px.drawdown:+.1f}%" if px.drawdown is not None else "–",
+            "1 Bulan": f"{px.ret_1m:+.1f}%" if px.ret_1m is not None else "–",
+            "vs MA200": f"{px.vs_ma200:+.1f}%" if px.vs_ma200 is not None else "–",
+            "Alasan": why,
+            "Isu fundamental": " · ".join(f"{c.icon} {c.name}" for c in r.issues[:3]) or "–",
+            "_rank": health.DCA_RANK[sig],
+            "_dd": px.drawdown if px.drawdown is not None else 0,
+        })
+    _dca_df = pd.DataFrame(_dca_rows).sort_values(["_rank", "_dd"])
+    _cands = _dca_df[_dca_df["_rank"] <= 1]["Ticker"].tolist()
+    if _cands:
+        st.info("🛒 **Kandidat tambah DCA:** " + ", ".join(f"**{t}**" for t in _cands)
+                + " — fundamental lolos semua cek, harga sedang terdiskon.")
+    else:
+        st.caption("Belum ada holding dengan fundamental sehat yang sedang terdiskon — lanjutkan DCA rutin.")
+    st.dataframe(_dca_df.drop(columns=["_rank", "_dd"]), hide_index=True, use_container_width=True)
+    st.caption("Aturan: 🟢🟢 sehat & turun ≥30% dari high (atau ≥20% + di bawah MA200) · "
+               "🟢 sehat & turun ≥15% / di bawah MA200 / −10% sebulan · "
+               "🟡 ada tanda waspada, DCA porsi normal saja · ⛔ fundamental rusak, hentikan DCA "
+               "sampai tesis dicek ulang.")
+
+    st.markdown("#### 🔎 Detail cek fundamental per saham")
+    for r in sorted(health_reports.values(), key=lambda r: _order[r.overall]):
+        with st.expander(f"{r.label.split(' ')[0]} {r.ticker} — detail {len(r.checks)} cek"):
+            render_health_detail(r)
+
+    st.markdown("---")
     # ── Portfolio Performance Dashboard ──────────────────────────────────────
     st.markdown("## 📈 Portfolio Performance")
 
@@ -1432,7 +1501,7 @@ def get_stock_data(ticker: str):
     try:
         tk   = yf.Ticker(ticker)
         info = tk.info or {}
-        hist = tk.history(period="6mo", interval="1d")
+        hist = tk.history(period="1y", interval="1d")
         if hist.empty:
             return None, None, []
         hist = calc_indicators(hist)
@@ -1497,7 +1566,12 @@ def build_context(ticker, info, hist, news) -> str:
         "Beta":           info.get("beta"),
     }
     fund_str = "\n".join(f"  {k}: {v}" for k, v in fund.items() if v is not None)
-    news_str = "\n".join(f"- {n.get('title','')}" for n in news[:5]) or "No recent news"
+    def _news_line(n):
+        c = n.get("content") or n              # yfinance >= 0.2.48 nests under "content"
+        title = c.get("title") or ""
+        date  = (c.get("pubDate") or "")[:10]
+        return f"- [{date}] {title}" if date else f"- {title}"
+    news_str = "\n".join(l for l in (_news_line(n) for n in news[:8]) if l.strip("- []")) or "No recent news"
 
     return f"""
 === {ticker} DATA ({datetime.now().strftime('%Y-%m-%d')}) ===
@@ -1772,6 +1846,11 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
     prev      = hist["Close"].iloc[-2]
     chg       = (price - prev) / prev * 100
     ctx       = build_context(ticker, info, hist, news)
+    try:
+        health_rep = get_health(ticker)
+    except Exception:
+        health_rep = health.HealthReport(ticker)
+    ctx += "\n" + health_rep.to_text() + "\n"
 
     # Header
     st.markdown(f"## {company} ({ticker})")
@@ -1786,6 +1865,14 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
               ("Oversold"  if pd.notna(rsi_now) and rsi_now < 30 else "Neutral"))
 
     st.plotly_chart(render_chart(hist, ticker), use_container_width=True)
+
+    st.markdown(f"### 🩺 Fundamental Health — {health_rep.label}")
+    if health_rep.overall == "red":
+        st.error("🚨 Ada tanda kerusakan fundamental. Untuk pegangan jangka panjang, "
+                 "pastikan isu di bawah bersifat sementara sebelum menambah posisi.")
+    elif health_rep.overall == "warn":
+        st.warning("⚠️ Ada tanda awal pelemahan fundamental — pantau earnings berikutnya.")
+    render_health_detail(health_rep)
     st.markdown("---")
     st.markdown("## 🤖 Multi-Agent Analysis")
 
@@ -1803,6 +1890,9 @@ Analyze the stock data. Cover:
 - Balance sheet: FCF generation, debt burden
 - Competitive moat & sector positioning
 - Intrinsic value estimate vs current price
+- The FUNDAMENTAL HEALTH checks in the data: for each 🔴/🟡 flag, judge whether it is
+  temporary (one-off, cyclical, investment phase) or structural (moat erosion, secular decline)
+The investor holds for 10+ years, so weigh durability of the business over near-term noise.
 Be data-driven. End with BULLISH / BEARISH / NEUTRAL verdict.""",
         user=f"Fundamental analysis for {ticker}:\n{ctx}", max_tokens=max_tok)
     progress.progress(1/7)
@@ -1885,9 +1975,12 @@ Focus on what bulls are ignoring, rationalizing, or getting wrong.""",
             f"BEAR CASE:\n{results['bear']}")
     results["judge"] = call_agent(client,
         system="""You are the Chief Risk Officer delivering the final trade decision.
-Review all reports and the bull/bear debate. Structure your output EXACTLY as:
+The investor is a LONG-TERM holder (10+ years). Price drops caused by temporary issues
+are opportunities; deterioration of the business itself (see FUNDAMENTAL HEALTH flags)
+is the real risk. Review all reports and the bull/bear debate. Structure your output EXACTLY as:
 
-1. DECISION: BUY / HOLD / SELL  |  Conviction: HIGH / MEDIUM / LOW
+1. DECISION: <one of BUY, HOLD, SELL>  |  Conviction: <one of HIGH, MEDIUM, LOW>
+   LONG-TERM THESIS: <one of INTACT, AT RISK, BROKEN> — one sentence why
 2. RATIONALE: Why this side wins (2-3 sentences)
 3. ENTRY PLAN:
    - Immediate entry: X% of intended position
@@ -1908,10 +2001,12 @@ Be specific with price levels. Be decisive. No hedging.""",
     progress.empty()
 
     # ── Render ────────────────────────────────────────────────────────────────
-    j_up = results["judge"].upper()
-    if "BUY" in j_up[:300]:
+    import re
+    _m = re.search(r"DECISION\W*(BUY|HOLD|SELL)\b", results["judge"].upper())
+    _dec = _m.group(1) if _m else "HOLD"
+    if _dec == "BUY":
         dcls, dicon, dlbl = "decision-buy",  "🟢", "BUY"
-    elif "SELL" in j_up[:300]:
+    elif _dec == "SELL":
         dcls, dicon, dlbl = "decision-sell", "🔴", "SELL"
     else:
         dcls, dicon, dlbl = "decision-hold", "🟡", "HOLD"

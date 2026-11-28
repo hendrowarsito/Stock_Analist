@@ -1,0 +1,505 @@
+"""
+Fundamental Health Monitor — early warning for long-term (10y+) holdings.
+
+Idea: a long-term holder does not care about price noise, only about whether the
+*business* is deteriorating. Each check below is a "thesis breaker" signal.
+
+    🟢 ok    – healthy
+    🟡 warn  – early deterioration, review at next earnings
+    🔴 red   – fundamental damage, re-examine the investment thesis
+    ⚪ na    – not enough data
+
+This module has no Streamlit dependency so it can be reused by the scheduled
+alert script (health_alert.py).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import pandas as pd
+
+REV_LABELS   = ["Total Revenue", "Revenue", "Operating Revenue"]
+GP_LABELS    = ["Gross Profit"]
+OPINC_LABELS = ["Operating Income", "Total Operating Income As Reported"]
+EBIT_LABELS  = ["EBIT", "Operating Income"]
+EBITDA_LABELS = ["EBITDA", "Normalized EBITDA"]
+NI_LABELS    = ["Net Income", "Net Income Common Stockholders"]
+INT_LABELS   = ["Interest Expense", "Interest Expense Non Operating"]
+FCF_LABELS   = ["Free Cash Flow"]
+OCF_LABELS   = ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"]
+CAPEX_LABELS = ["Capital Expenditure", "Purchase Of PPE"]
+SHARES_LABELS = ["Ordinary Shares Number", "Share Issued"]
+DIL_SHARES_LABELS = ["Diluted Average Shares", "Basic Average Shares"]
+CASH_LABELS  = ["Cash Cash Equivalents And Short Term Investments",
+                "Cash And Cash Equivalents", "Cash Financial"]
+DEBT_LABELS  = ["Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt"]
+AR_LABELS    = ["Accounts Receivable", "Receivables"]
+
+STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
+OVERALL_LABEL = {
+    "red":  "🔴 Fundamental Rusak — tinjau ulang tesis",
+    "warn": "🟡 Waspada — pantau earnings berikutnya",
+    "ok":   "🟢 Sehat",
+    "na":   "⚪ Data tidak cukup",
+}
+
+
+# ── Data structures ───────────────────────────────────────────────────────────
+@dataclass
+class Check:
+    name: str
+    status: str          # ok | warn | red | na
+    value: str
+    detail: str
+
+    @property
+    def icon(self) -> str:
+        return STATUS_ICON[self.status]
+
+
+@dataclass
+class HealthReport:
+    ticker: str
+    checks: list[Check] = field(default_factory=list)
+
+    @property
+    def n_red(self) -> int:
+        return sum(c.status == "red" for c in self.checks)
+
+    @property
+    def n_warn(self) -> int:
+        return sum(c.status == "warn" for c in self.checks)
+
+    @property
+    def n_valid(self) -> int:
+        return sum(c.status != "na" for c in self.checks)
+
+    @property
+    def overall(self) -> str:
+        if self.n_valid < 3:
+            return "na"
+        if self.n_red >= 1 or self.n_warn >= 3:
+            return "red"
+        if self.n_warn >= 1:
+            return "warn"
+        return "ok"
+
+    @property
+    def label(self) -> str:
+        return OVERALL_LABEL[self.overall]
+
+    @property
+    def issues(self) -> list[Check]:
+        order = {"red": 0, "warn": 1}
+        return sorted([c for c in self.checks if c.status in order],
+                      key=lambda c: order[c.status])
+
+    def to_text(self) -> str:
+        """Plain-text summary (for LLM context / email)."""
+        lines = [f"FUNDAMENTAL HEALTH ({self.ticker}): {self.label}"]
+        for c in self.checks:
+            if c.status != "na":
+                lines.append(f"  {c.icon} {c.name}: {c.value} — {c.detail}")
+        return "\n".join(lines)
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+def _row(df: pd.DataFrame | None, labels: list[str]) -> pd.Series | None:
+    """First matching row as a float Series sorted oldest → newest."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return None
+    for lbl in labels:
+        if lbl in df.index:
+            s = df.loc[lbl]
+            if isinstance(s, pd.DataFrame):      # duplicated label
+                s = s.iloc[0]
+            s = pd.to_numeric(s, errors="coerce").dropna()
+            if len(s) == 0:
+                continue
+            try:
+                s.index = pd.to_datetime(s.index)
+            except Exception:
+                pass
+            return s.sort_index()
+    return None
+
+
+def _ttm(q: pd.Series | None, offset: int = 0) -> float | None:
+    """Sum of 4 quarters ending `offset` quarters before the latest."""
+    if q is None:
+        return None
+    end = len(q) - offset
+    if end < 4:
+        return None
+    return float(q.iloc[end - 4:end].sum())
+
+
+def _pct(new, old) -> float | None:
+    if new is None or old is None or old == 0 or any(map(_isnan, (new, old))):
+        return None
+    return (new / old - 1) * 100 if old > 0 else (new - old) / abs(old) * 100
+
+
+def _isnan(x) -> bool:
+    try:
+        return math.isnan(float(x))
+    except Exception:
+        return True
+
+
+def _na(name: str, why: str = "data tidak tersedia") -> Check:
+    return Check(name, "na", "–", why)
+
+
+def _grade(value, warn, red, higher_is_bad=True) -> str:
+    if higher_is_bad:
+        return "red" if value >= red else ("warn" if value >= warn else "ok")
+    return "red" if value <= red else ("warn" if value <= warn else "ok")
+
+
+# ── Individual checks ─────────────────────────────────────────────────────────
+def check_revenue_trend(rev_q, rev_a) -> Check:
+    name = "Pertumbuhan Revenue"
+    yoy = []                                  # per-quarter YoY, newest first
+    if rev_q is not None:
+        for i in range(min(3, len(rev_q) - 4)):
+            yoy.append(_pct(float(rev_q.iloc[-1 - i]), float(rev_q.iloc[-5 - i])))
+    yoy = [y for y in yoy if y is not None]
+    ann = None
+    if rev_a is not None and len(rev_a) >= 2:
+        ann = _pct(float(rev_a.iloc[-1]), float(rev_a.iloc[-2]))
+
+    if not yoy and ann is None:
+        return _na(name)
+    latest = yoy[0] if yoy else ann
+    src = "YoY kuartal terakhir" if yoy else "YoY tahunan"
+    neg_q = sum(1 for y in yoy[:2] if y < 0)
+    if neg_q >= 2 or (ann is not None and ann < 0 and latest < 0):
+        return Check(name, "red", f"{latest:+.1f}%",
+                     f"Revenue turun YoY beruntun ({src}). Bisnis menyusut.")
+    if latest < 0:
+        return Check(name, "warn", f"{latest:+.1f}%", f"Revenue turun YoY ({src}).")
+    return Check(name, "ok", f"{latest:+.1f}%", f"{src} masih tumbuh.")
+
+
+def check_growth_decel(rev_q, rev_a) -> Check:
+    name = "Perlambatan Growth"
+    if rev_a is None or len(rev_a) < 3 or rev_q is None or len(rev_q) < 5:
+        return _na(name)
+    r0, r1, yrs = float(rev_a.iloc[0]), float(rev_a.iloc[-1]), len(rev_a) - 1
+    if r0 <= 0 or r1 <= 0:
+        return _na(name)
+    cagr = ((r1 / r0) ** (1 / yrs) - 1) * 100
+    yoy = _pct(float(rev_q.iloc[-1]), float(rev_q.iloc[-5]))
+    if yoy is None or cagr < 10:
+        return Check(name, "na" if yoy is None else "ok",
+                     f"{yoy:+.1f}% vs CAGR {cagr:.1f}%" if yoy is not None else "–",
+                     "CAGR < 10%, cek perlambatan tidak relevan." if yoy is not None else "data tidak tersedia")
+    ratio = yoy / cagr
+    val = f"{yoy:+.1f}% vs CAGR {cagr:.1f}%"
+    if ratio < 0.25:
+        return Check(name, "red", val, "Growth runtuh: < 25% dari CAGR historis.")
+    if ratio < 0.5:
+        return Check(name, "warn", val, "Growth melambat: < 50% dari CAGR historis.")
+    return Check(name, "ok", val, "Growth sejalan dengan tren historis.")
+
+
+def _margin_check(name, num_q, num_a, rev_q, rev_a, warn_pp, red_pp) -> Check:
+    if num_a is None or rev_a is None:
+        return _na(name)
+    a = (num_a / rev_a).dropna()
+    a = a[rev_a.reindex(a.index) > 0] * 100
+    # current margin: TTM if we have 4 quarters, else latest annual
+    cur, src = None, "TTM"
+    nt, rt = _ttm(num_q), _ttm(rev_q)
+    if nt is not None and rt and rt > 0:
+        cur = nt / rt * 100
+        base = a.iloc[:-1] if len(a) >= 3 else a          # exclude latest FY
+    elif len(a) >= 2:
+        cur, src, base = float(a.iloc[-1]), "FY terakhir", a.iloc[:-1]
+    else:
+        return _na(name)
+    if len(base) == 0:
+        return _na(name)
+    hist = float(base.mean())
+    drop = hist - cur
+    val = f"{cur:.1f}% ({src}) vs rata-rata {hist:.1f}%"
+    st = _grade(drop, warn_pp, red_pp)
+    msg = {"red": f"Margin tergerus {drop:.1f} pp — tanda daya saing/pricing power melemah.",
+           "warn": f"Margin turun {drop:.1f} pp dari rata-rata historis.",
+           "ok": "Margin stabil/naik."}[st]
+    return Check(name, st, val, msg)
+
+
+def check_fcf(fcf_q, fcf_a, rev_q) -> Check:
+    name = "Free Cash Flow"
+    ttm = _ttm(fcf_q)
+    if ttm is None and fcf_a is not None and len(fcf_a):
+        ttm = float(fcf_a.iloc[-1])
+    if ttm is None:
+        return _na(name)
+    prior_pos = fcf_a is not None and len(fcf_a) >= 2 and float(fcf_a.iloc[:-1].mean()) > 0
+    rt = _ttm(rev_q)
+    margin = f" (margin {ttm / rt * 100:+.1f}%)" if rt and rt > 0 else ""
+    val = f"${ttm / 1e9:,.2f}B{margin}"
+    if ttm < 0 and prior_pos:
+        return Check(name, "red", val, "FCF berubah negatif padahal historis positif.")
+    if ttm < 0:
+        return Check(name, "warn", val, "FCF masih negatif (bisnis belum self-funding) — lihat cash runway.")
+    prev = _ttm(fcf_q, offset=4)
+    if prev is not None and prev > 0 and ttm < prev * 0.6:
+        return Check(name, "warn", val, f"FCF turun {(1 - ttm / prev) * 100:.0f}% YoY.")
+    return Check(name, "ok", val, "FCF positif.")
+
+
+def check_dilution(shares_q, shares_a, dil_q) -> Check:
+    name = "Dilusi Saham"
+    chg = None
+    for s, lag in ((shares_q, 4), (dil_q, 4), (shares_a, 1)):
+        if s is not None and len(s) > lag:
+            chg = _pct(float(s.iloc[-1]), float(s.iloc[-1 - lag]))
+            if chg is not None:
+                break
+    if chg is None:
+        return _na(name)
+    st = _grade(chg, 3, 7)
+    msg = {"red": "Dilusi berat — porsi kepemilikan jangka panjang tergerus.",
+           "warn": "Jumlah saham naik > 3%/tahun (SBC/penerbitan saham).",
+           "ok": "Jumlah saham stabil/buyback."}[st]
+    return Check(name, st, f"{chg:+.1f}% YoY", msg)
+
+
+def check_leverage(cash, debt, ebitda_ttm, fcf_ttm) -> Check:
+    name = "Utang & Likuiditas"
+    if cash is None and debt is None:
+        return _na(name)
+    cash, debt = cash or 0.0, debt or 0.0
+    net_debt = debt - cash
+    # cash-burning company → runway
+    if fcf_ttm is not None and fcf_ttm < 0:
+        runway = cash / -fcf_ttm if fcf_ttm else float("inf")
+        st = "red" if runway < 1 else ("warn" if runway < 2 else "ok")
+        msg = {"red": "Kas habis < 1 tahun — risiko dilusi/utang baru tinggi.",
+               "warn": "Cash runway < 2 tahun.",
+               "ok": "Cash runway memadai."}[st]
+        return Check(name, st, f"Runway {runway:.1f} th (kas ${cash / 1e9:.2f}B)", msg)
+    if net_debt <= 0:
+        return Check(name, "ok", f"Net cash ${-net_debt / 1e9:.2f}B", "Kas lebih besar dari utang.")
+    if not ebitda_ttm or ebitda_ttm <= 0:
+        return Check(name, "warn", f"Net debt ${net_debt / 1e9:.2f}B", "Punya net debt tapi EBITDA ≤ 0.")
+    lev = net_debt / ebitda_ttm
+    st = _grade(lev, 2.5, 4)
+    msg = {"red": "Net debt/EBITDA > 4× — beban utang berat.",
+           "warn": "Net debt/EBITDA > 2.5×.",
+           "ok": "Leverage terkendali."}[st]
+    return Check(name, st, f"{lev:.1f}× Net debt/EBITDA", msg)
+
+
+def check_interest_cover(ebit_ttm, int_ttm) -> Check:
+    name = "Interest Coverage"
+    if ebit_ttm is None or not int_ttm or abs(int_ttm) < 1e6:
+        return _na(name, "tidak ada beban bunga material")
+    cov = ebit_ttm / abs(int_ttm)
+    st = _grade(cov, 4, 1.5, higher_is_bad=False)
+    msg = {"red": "Laba operasi hampir tidak cukup bayar bunga.",
+           "warn": "Coverage bunga tipis (< 4×).",
+           "ok": "Bunga mudah ditutup laba operasi."}[st]
+    return Check(name, st, f"{cov:.1f}×", msg)
+
+
+def check_profit_flip(ni_q, ni_a) -> Check:
+    name = "Laba Bersih"
+    ttm = _ttm(ni_q)
+    if ttm is None and ni_a is not None and len(ni_a):
+        ttm = float(ni_a.iloc[-1])
+    if ttm is None:
+        return _na(name)
+    prev = _ttm(ni_q, offset=4)
+    if prev is None and ni_a is not None and len(ni_a) >= 2:
+        prev = float(ni_a.iloc[-2])
+    hist_pos = ni_a is not None and len(ni_a) >= 3 and float(ni_a.iloc[:-1].mean()) > 0
+    val = f"${ttm / 1e9:,.2f}B TTM"
+    if ttm < 0 and ((prev is not None and prev > 0) or hist_pos):
+        return Check(name, "red", val, "Berbalik dari untung menjadi rugi.")
+    if prev is not None and prev > 0 and ttm < prev * 0.5:
+        return Check(name, "warn", val, f"Laba turun {(1 - ttm / prev) * 100:.0f}% YoY.")
+    if ttm < 0:
+        return Check(name, "warn", val, "Masih rugi bersih.")
+    return Check(name, "ok", val, "Profitabel.")
+
+
+def check_receivables(ar_q, rev_q) -> Check:
+    name = "Kualitas Revenue (Piutang)"
+    if ar_q is None or rev_q is None or len(ar_q) < 5 or len(rev_q) < 5:
+        return _na(name)
+    ar_g = _pct(float(ar_q.iloc[-1]), float(ar_q.iloc[-5]))
+    rv_g = _pct(float(rev_q.iloc[-1]), float(rev_q.iloc[-5]))
+    if ar_g is None or rv_g is None:
+        return _na(name)
+    gap = ar_g - rv_g
+    st = _grade(gap, 25, 50)
+    msg = {"red": "Piutang tumbuh jauh lebih cepat dari revenue — kemungkinan penjualan 'dipaksakan'.",
+           "warn": "Piutang tumbuh lebih cepat dari revenue.",
+           "ok": "Piutang sejalan dengan revenue."}[st]
+    return Check(name, st, f"AR {ar_g:+.0f}% vs Rev {rv_g:+.0f}%", msg)
+
+
+def check_estimate_revisions(eps_trend: pd.DataFrame | None) -> Check:
+    name = "Revisi Estimasi EPS (Analis)"
+    if eps_trend is None or not isinstance(eps_trend, pd.DataFrame) or eps_trend.empty:
+        return _na(name)
+    row = None
+    for period in ("+1y", "0y"):
+        if period in eps_trend.index:
+            row = eps_trend.loc[period]
+            break
+    if row is None or "current" not in row or "90daysAgo" not in row:
+        return _na(name)
+    chg = _pct(row["current"], row["90daysAgo"])
+    if chg is None:
+        return _na(name)
+    st = _grade(chg, -10, -20, higher_is_bad=False)
+    msg = {"red": "Analis memangkas estimasi laba > 20% dalam 90 hari — ada masalah nyata.",
+           "warn": "Estimasi laba diturunkan > 10% dalam 90 hari.",
+           "ok": "Estimasi laba stabil/naik — penurunan harga kemungkinan bukan karena bisnis."}[st]
+    return Check(name, st, f"{chg:+.1f}% (90 hari)", msg)
+
+
+# ── Main entry points ─────────────────────────────────────────────────────────
+def fetch_raw(ticker: str) -> dict:
+    """Fetch all statements needed for the health check (network)."""
+    import yfinance as yf
+    tk = yf.Ticker(ticker)
+    raw = {}
+    for key, attr in [
+        ("inc_q", "quarterly_income_stmt"), ("inc_a", "income_stmt"),
+        ("bs_q", "quarterly_balance_sheet"), ("bs_a", "balance_sheet"),
+        ("cf_q", "quarterly_cashflow"), ("cf_a", "cashflow"),
+        ("eps_trend", "eps_trend"),
+    ]:
+        try:
+            raw[key] = getattr(tk, attr)
+        except Exception:
+            raw[key] = None
+    return raw
+
+
+def assess(ticker: str, raw: dict) -> HealthReport:
+    """Pure function: raw statements → HealthReport."""
+    inc_q, inc_a = raw.get("inc_q"), raw.get("inc_a")
+    bs_q, bs_a = raw.get("bs_q"), raw.get("bs_a")
+    cf_q, cf_a = raw.get("cf_q"), raw.get("cf_a")
+
+    rev_q, rev_a = _row(inc_q, REV_LABELS), _row(inc_a, REV_LABELS)
+    fcf_q, fcf_a = _row(cf_q, FCF_LABELS), _row(cf_a, FCF_LABELS)
+    if fcf_q is None:                                     # OCF − capex fallback
+        ocf, cap = _row(cf_q, OCF_LABELS), _row(cf_q, CAPEX_LABELS)
+        if ocf is not None:
+            fcf_q = ocf - (cap.reindex(ocf.index).fillna(0).abs() if cap is not None else 0)
+
+    bs = bs_q if bs_q is not None and not getattr(bs_q, "empty", True) else bs_a
+    cash_s, debt_s = _row(bs, CASH_LABELS), _row(bs, DEBT_LABELS)
+    cash = float(cash_s.iloc[-1]) if cash_s is not None else None
+    debt = float(debt_s.iloc[-1]) if debt_s is not None else (0.0 if cash is not None else None)
+
+    def ttm_or_annual(labels):
+        v = _ttm(_row(inc_q, labels))
+        if v is None:
+            a = _row(inc_a, labels)
+            v = float(a.iloc[-1]) if a is not None and len(a) else None
+        return v
+
+    fcf_ttm = _ttm(fcf_q)
+    if fcf_ttm is None and fcf_a is not None and len(fcf_a):
+        fcf_ttm = float(fcf_a.iloc[-1])
+
+    rep = HealthReport(ticker)
+    rep.checks = [
+        check_revenue_trend(rev_q, rev_a),
+        check_growth_decel(rev_q, rev_a),
+        _margin_check("Gross Margin", _row(inc_q, GP_LABELS), _row(inc_a, GP_LABELS),
+                      rev_q, rev_a, warn_pp=3, red_pp=7),
+        _margin_check("Operating Margin", _row(inc_q, OPINC_LABELS), _row(inc_a, OPINC_LABELS),
+                      rev_q, rev_a, warn_pp=5, red_pp=10),
+        check_fcf(fcf_q, fcf_a, rev_q),
+        check_profit_flip(_row(inc_q, NI_LABELS), _row(inc_a, NI_LABELS)),
+        check_dilution(_row(bs_q, SHARES_LABELS), _row(bs_a, SHARES_LABELS),
+                       _row(inc_q, DIL_SHARES_LABELS)),
+        check_leverage(cash, debt, ttm_or_annual(EBITDA_LABELS), fcf_ttm),
+        check_interest_cover(ttm_or_annual(EBIT_LABELS), ttm_or_annual(INT_LABELS)),
+        check_receivables(_row(bs_q, AR_LABELS), rev_q),
+        check_estimate_revisions(raw.get("eps_trend")),
+    ]
+    return rep
+
+
+def run_health_check(ticker: str) -> HealthReport:
+    return assess(ticker, fetch_raw(ticker))
+
+
+# ── Price dislocation + DCA signal ────────────────────────────────────────────
+@dataclass
+class PriceSignal:
+    price: float | None = None
+    drawdown: float | None = None     # % from 52-week high (negative)
+    ret_1m: float | None = None       # % change over ~21 trading days
+    vs_ma200: float | None = None     # % vs 200-day SMA
+
+
+def price_signal(close: pd.Series | None) -> PriceSignal:
+    if close is None or len(close.dropna()) < 22:
+        return PriceSignal()
+    c = close.dropna()
+    p = float(c.iloc[-1])
+    hi = float(c.tail(252).max())
+    ma200 = float(c.tail(200).mean()) if len(c) >= 200 else None
+    return PriceSignal(
+        price=p,
+        drawdown=(p / hi - 1) * 100 if hi > 0 else None,
+        ret_1m=(p / float(c.iloc[-22]) - 1) * 100,
+        vs_ma200=(p / ma200 - 1) * 100 if ma200 else None,
+    )
+
+
+# DCA tiers, best first
+DCA_STRONG = "🟢🟢 DCA Agresif"
+DCA_BUY    = "🟢 Zona DCA"
+DCA_NORMAL = "⚪ DCA rutin"
+DCA_CAUTION = "🟡 DCA hati-hati"
+DCA_STOP   = "⛔ Stop DCA"
+DCA_NA     = "– Data kurang"
+DCA_RANK = {DCA_STRONG: 0, DCA_BUY: 1, DCA_CAUTION: 2, DCA_NORMAL: 3, DCA_STOP: 4, DCA_NA: 5}
+
+
+def dca_signal(rep: HealthReport, px: PriceSignal) -> tuple[str, str]:
+    """Combine fundamental health with price weakness.
+
+    Fundamental sehat + harga turun → tambah DCA. Fundamental rusak → hentikan
+    DCA sampai tesis dicek ulang (jangan averaging down ke bisnis yang memburuk).
+    """
+    if rep.overall == "red":
+        return DCA_STOP, "Fundamental rusak — jangan averaging down sebelum tesis dicek ulang."
+    if px.drawdown is None:
+        return DCA_NA, "Data harga tidak tersedia."
+    dd, m1, ma = px.drawdown, px.ret_1m or 0.0, px.vs_ma200
+    below_ma = ma is not None and ma < 0
+    reasons = [f"{dd:.0f}% dari high 52w"]
+    if below_ma:
+        reasons.append(f"{ma:+.0f}% vs MA200")
+    if m1 <= -10:
+        reasons.append(f"{m1:+.0f}% 1 bulan")
+    why = ", ".join(reasons)
+
+    if rep.overall == "na":
+        return DCA_NA, "Data fundamental tidak cukup untuk menilai."
+    if rep.overall == "warn":
+        if dd <= -15 or below_ma:
+            return DCA_CAUTION, f"Harga turun ({why}) tapi ada {rep.n_warn} tanda waspada — porsi DCA normal, jangan dipercepat."
+        return DCA_NORMAL, "Ada tanda waspada; harga belum diskon."
+    # overall == ok
+    if dd <= -30 or (dd <= -20 and below_ma):
+        return DCA_STRONG, f"Fundamental sehat, harga diskon dalam ({why})."
+    if dd <= -15 or below_ma or m1 <= -10:
+        return DCA_BUY, f"Fundamental sehat, harga sedang turun ({why})."
+    return DCA_NORMAL, f"Fundamental sehat, harga dekat high ({dd:.0f}%)."

@@ -26,6 +26,28 @@ Multi-agent AI system untuk analisa saham US, powered by **Claude (Anthropic)**.
 └─────────────────────────────────────────────────────────┘
 ```
 
+## 🩺 Fundamental Health Monitor & 🛒 Sinyal DCA
+
+Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
+
+- **Health check 11 indikator** per saham (`health.py`): pertumbuhan revenue, perlambatan growth,
+  gross & operating margin vs historis, FCF, laba bersih, dilusi saham, utang/cash runway,
+  interest coverage, piutang vs revenue, dan revisi estimasi EPS analis.
+  Status: 🟢 Sehat · 🟡 Waspada · 🔴 Fundamental Rusak (tinjau ulang tesis).
+- **Sinyal DCA**: menggabungkan kesehatan fundamental dengan penurunan harga
+  (drawdown dari high 52 minggu, posisi vs MA200, return 1 bulan).
+  🟢🟢 DCA Agresif · 🟢 Zona DCA · 🟡 DCA hati-hati · ⚪ DCA rutin · ⛔ Stop DCA.
+
+Holdings diatur di `portfolio.py`.
+
+### Alert email mingguan otomatis
+Workflow `.github/workflows/health-alert.yml` menjalankan `health_alert.py` setiap Senin pagi WIB
+dan mengirim ringkasan ke email. Tambahkan di GitHub → Settings → Secrets and variables → Actions:
+`SMTP_USER`, `SMTP_PASS` (Gmail App Password), dan opsional `ALERT_TO`.
+Jalankan manual: `python health_alert.py --dry-run`.
+
+Tes: `python -m pytest tests`
+
 ## 🚀 Deploy ke Streamlit Cloud
 
 ### 1. Upload ke GitHub
