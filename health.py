@@ -40,6 +40,7 @@ AR_LABELS    = ["Accounts Receivable", "Receivables"]
 GROWTH_STAGE_MIN = 20     # unprofitable + growing ≥ this → judged as growth company
 GROWTH_OK = 25            # growth company: ≥ 25% YoY = adequate
 GROWTH_RED = 15           # growth company: < 15% YoY = growth no longer justifies burn
+FLAT_BAND = 2             # |YoY| < 2% is treated as flat, not a decline
 
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
 OVERALL_LABEL = {
@@ -187,12 +188,14 @@ def check_revenue_trend(rev_q, rev_a, growth_stage: bool = False) -> Check:
         return _na(name)
     latest = yoy[0] if yoy else ann
     src = "YoY kuartal terakhir" if yoy else "YoY tahunan"
-    neg_q = sum(1 for y in yoy[:2] if y < 0)
-    if neg_q >= 2 or (ann is not None and ann < 0 and latest < 0):
+    neg_q = sum(1 for y in yoy[:2] if y < -FLAT_BAND)
+    if neg_q >= 2 or (ann is not None and ann < -FLAT_BAND and latest < -FLAT_BAND):
         return Check(name, "red", f"{latest:+.1f}%",
-                     f"Revenue turun YoY beruntun ({src}). Bisnis menyusut.")
+                     f"Revenue turun > {FLAT_BAND}% YoY beruntun ({src}). Bisnis menyusut.")
     if latest < 0:
-        return Check(name, "warn", f"{latest:+.1f}%", f"Revenue turun YoY ({src}).")
+        flat = latest > -FLAT_BAND
+        return Check(name, "warn", f"{latest:+.1f}%",
+                     f"Revenue stagnan/datar ({src})." if flat else f"Revenue turun YoY ({src}).")
     if growth_stage:
         # A cash-burning company must grow fast enough to justify the burn.
         if latest < GROWTH_RED:
@@ -221,18 +224,26 @@ def check_growth_decel(rev_q, rev_a) -> Check:
                      "CAGR < 10%, cek perlambatan tidak relevan." if yoy is not None else "data tidak tersedia")
     ratio = yoy / cagr
     val = f"{yoy:+.1f}% vs CAGR {cagr:.1f}%"
-    if ratio < 0.25:
-        return Check(name, "red", val, "Growth runtuh: < 25% dari CAGR historis.")
-    if ratio < 0.5:
+    # Hyper-growth from a tiny base always "decelerates" vs its CAGR, so a slowdown
+    # is only flagged when absolute growth is also low.
+    if ratio < 0.25 and yoy < GROWTH_RED:
+        return Check(name, "red", val, f"Growth runtuh: < 25% dari CAGR historis dan < {GROWTH_RED}%.")
+    if ratio < 0.5 and yoy < GROWTH_OK:
         return Check(name, "warn", val, "Growth melambat: < 50% dari CAGR historis.")
+    if ratio < 0.5:
+        return Check(name, "ok", val, f"Melambat dari CAGR historis tapi masih tumbuh ≥ {GROWTH_OK}% — "
+                                      "wajar saat skala bisnis membesar.")
     return Check(name, "ok", val, "Growth sejalan dengan tren historis.")
 
 
-def _margin_check(name, num_q, num_a, rev_q, rev_a, warn_pp, red_pp) -> Check:
+def _margin_check(name, num_q, num_a, rev_q, rev_a, warn_pp, red_pp,
+                  soften_if_dollars_grow: bool = False) -> Check:
     if num_a is None or rev_a is None:
         return _na(name)
+    ref = _ttm(rev_q) or float(rev_a.iloc[-1])
     a = (num_a / rev_a).dropna()
-    a = a[rev_a.reindex(a.index) > 0] * 100
+    # ignore years where revenue was < 10% of today's (pre-commercial years distort margins)
+    a = a[rev_a.reindex(a.index) >= max(ref * 0.1, 1e-9)] * 100
     # current margin: TTM if we have 4 quarters, else latest annual
     cur, src = None, "TTM"
     nt, rt = _ttm(num_q), _ttm(rev_q)
@@ -252,6 +263,14 @@ def _margin_check(name, num_q, num_a, rev_q, rev_a, warn_pp, red_pp) -> Check:
     msg = {"red": f"Margin tergerus {drop:.1f} pp — tanda daya saing/pricing power melemah.",
            "warn": f"Margin turun {drop:.1f} pp dari rata-rata historis.",
            "ok": "Margin stabil/naik."}[st]
+    if soften_if_dollars_grow and st == "red":
+        g = _pct(_ttm(num_q), _ttm(num_q, offset=4))
+        if g is None and len(num_a) >= 2:
+            g = _pct(float(num_a.iloc[-1]), float(num_a.iloc[-2]))
+        if g is not None and g >= GROWTH_STAGE_MIN:
+            st = "warn"
+            msg = (f"Margin turun {drop:.1f} pp, tapi laba kotor (dolar) masih tumbuh {g:+.0f}% YoY — "
+                   "kemungkinan pergeseran bauran produk. Cek apakah disengaja atau karena tekanan harga.")
     return Check(name, st, val, msg)
 
 
@@ -276,13 +295,17 @@ def check_fcf(fcf_q, fcf_a, rev_q) -> Check:
     return Check(name, "ok", val, "FCF positif.")
 
 
-def check_dilution(shares_q, shares_a, dil_q, warn=3, red=7) -> Check:
+def check_dilution(shares_q, shares_a, dil_q, warn=3, red=7, dil_a=None) -> Check:
+    """Prefer weighted diluted average shares (income statement): balance-sheet share
+    counts can include issued-but-unvested restricted stock (e.g. CEO awards)."""
     name = "Dilusi Saham"
-    chg = None
-    for s, lag in ((shares_q, 4), (dil_q, 4), (shares_a, 1)):
+    chg, src = None, ""
+    for s, lag, label in ((dil_q, 4, "diluted avg shares"), (dil_a, 1, "diluted avg shares, tahunan"),
+                          (shares_q, 4, "saham beredar"), (shares_a, 1, "saham beredar, tahunan")):
         if s is not None and len(s) > lag:
             chg = _pct(float(s.iloc[-1]), float(s.iloc[-1 - lag]))
             if chg is not None:
+                src = label
                 break
     if chg is None:
         return _na(name)
@@ -290,7 +313,7 @@ def check_dilution(shares_q, shares_a, dil_q, warn=3, red=7) -> Check:
     msg = {"red": "Dilusi berat — porsi kepemilikan jangka panjang tergerus.",
            "warn": f"Jumlah saham naik > {warn}%/tahun (SBC/penerbitan saham).",
            "ok": "Jumlah saham stabil/buyback."}[st]
-    return Check(name, st, f"{chg:+.1f}% YoY", msg)
+    return Check(name, st, f"{chg:+.1f}% YoY ({src})", msg)
 
 
 def check_leverage(cash, debt, ebitda_ttm, fcf_ttm) -> Check:
@@ -530,7 +553,12 @@ def assess(ticker: str, raw: dict) -> HealthReport:
     if growth:
         cash_checks = [
             _burn_check("Tren Cash Burn (FCF Margin)", "FCF margin", fcf_q, fcf_a, rev_q, rev_a),
-            _burn_check("Tren Kerugian (Net Margin)", "Net margin", ni_q, ni_a, rev_q, rev_a),
+            # operating (not net) margin: net income of early-stage companies is often
+            # distorted by non-cash items (warrant revaluation, related-party interest)
+            (_burn_check("Tren Rugi Operasi (Op. Margin)", "Operating margin",
+                         _row(inc_q, OPINC_LABELS), _row(inc_a, OPINC_LABELS), rev_q, rev_a)
+             if _row(inc_q, OPINC_LABELS) is not None or _row(inc_a, OPINC_LABELS) is not None
+             else _burn_check("Tren Kerugian (Net Margin)", "Net margin", ni_q, ni_a, rev_q, rev_a)),
         ]
     else:
         cash_checks = [check_fcf(fcf_q, fcf_a, rev_q), check_profit_flip(ni_q, ni_a)]
@@ -539,13 +567,15 @@ def assess(ticker: str, raw: dict) -> HealthReport:
         check_forward_growth(raw.get("rev_est"), growth),
         check_growth_decel(rev_q, rev_a),
         _margin_check("Gross Margin", _row(inc_q, GP_LABELS), _row(inc_a, GP_LABELS),
-                      rev_q, rev_a, warn_pp=3, red_pp=7),
-        _margin_check("Operating Margin", _row(inc_q, OPINC_LABELS), _row(inc_a, OPINC_LABELS),
-                      rev_q, rev_a, warn_pp=5, red_pp=10),
+                      rev_q, rev_a, warn_pp=3, red_pp=7, soften_if_dollars_grow=True),
+        *([] if growth else [
+            _margin_check("Operating Margin", _row(inc_q, OPINC_LABELS), _row(inc_a, OPINC_LABELS),
+                          rev_q, rev_a, warn_pp=5, red_pp=10)]),
         *cash_checks,
         check_dilution(_row(bs_q, SHARES_LABELS), _row(bs_a, SHARES_LABELS),
                        _row(inc_q, DIL_SHARES_LABELS),
-                       *((5, 10) if growth else (3, 7))),
+                       *((5, 10) if growth else (3, 7)),
+                       dil_a=_row(inc_a, DIL_SHARES_LABELS)),
         check_leverage(cash, debt, ttm_or_annual(EBITDA_LABELS), fcf_ttm),
         (_na("Interest Coverage", "tidak relevan untuk fase growth (laba operasi memang negatif) — lihat cash runway")
          if growth else check_interest_cover(ttm_or_annual(EBIT_LABELS), ttm_or_annual(INT_LABELS))),

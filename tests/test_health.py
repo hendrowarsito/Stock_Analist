@@ -136,7 +136,7 @@ def test_growth_company_burning_cash_but_improving_is_healthy():
     assert rep.stage == "growth", rep.stage_reason
     assert c["Pertumbuhan Revenue"].status == "ok"
     assert c["Tren Cash Burn (FCF Margin)"].status == "ok"
-    assert c["Tren Kerugian (Net Margin)"].status == "ok"
+    assert c["Tren Rugi Operasi (Op. Margin)"].status == "ok"
     assert "Free Cash Flow" not in c and "Laba Bersih" not in c   # not penalised for FCF < 0
     assert rep.overall == "ok", rep.to_text()
 
@@ -161,3 +161,51 @@ def test_profitable_company_is_mature_stage():
 
 def test_unprofitable_slow_grower_is_stalled():
     assert health.assess("BAD", broken()).stage == "stalled"
+
+
+# ── Regression cases from real screenshots (Nov 2026) ─────────────────────────
+def test_flat_revenue_is_warn_not_red():
+    # TSLA-like: revenue YoY -0.2% and -1% → flat, not "shrinking"
+    raw = healthy()
+    rev = [100, 105, 110, 115, 115, 104, 109.8, 114.77]
+    raw["inc_q"].loc["Total Revenue"] = [x * 1e7 for x in rev][::-1]
+    c = by_name(health.assess("FLAT", raw))
+    assert c["Pertumbuhan Revenue"].status == "warn", c["Pertumbuhan Revenue"]
+
+
+def test_dilution_prefers_diluted_average_shares():
+    # TSLA-like: balance-sheet share count jumps (unvested restricted award)
+    raw = healthy()
+    raw["bs_q"].loc["Ordinary Shares Number"] = [1.19e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9]
+    raw["inc_q"].loc["Diluted Average Shares"] = [1.01e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9, 1.0e9]
+    c = by_name(health.assess("RSU", raw))
+    assert c["Dilusi Saham"].status == "ok", c["Dilusi Saham"]
+    assert "diluted" in c["Dilusi Saham"].value
+
+
+def test_gross_margin_drop_with_growing_gross_profit_is_warn():
+    # HIMS-like: GM 80% → 64% while revenue +50% → gross profit dollars still +20%+
+    rev_q = [100, 110, 120, 130, 150, 165, 180, 195]
+    gm = [0.80, 0.80, 0.80, 0.80, 0.66, 0.65, 0.64, 0.63]
+    raw = healthy()
+    raw["inc_q"].loc["Total Revenue"] = [x * 1e7 for x in rev_q][::-1]
+    raw["inc_q"].loc["Gross Profit"] = [r * g * 1e7 for r, g in zip(rev_q, gm)][::-1]
+    raw["inc_a"].loc["Gross Profit"] = [x * 0.8 for x in [3e9, 3.6e9, 4.3e9, 5.1e9]][::-1]
+    c = by_name(health.assess("MIX", raw))
+    assert c["Gross Margin"].status == "warn", c["Gross Margin"]
+    assert "bauran" in c["Gross Margin"].detail
+
+
+def test_tiny_base_hypergrowth_not_flagged_as_collapse():
+    # IBRX-like: revenue from ~0 → CAGR ~700%, latest YoY +52%
+    rev_q = [5, 10, 20, 40, 60, 80, 100, 61]                     # latest vs Q-4 (40) ≈ +52%
+    m_op = [-3.0, -2.6, -2.2, -1.9, -1.7, -1.6, -1.5, -1.5]      # op margin improving
+    raw = _growth_co(rev_q, m_op, m_op, [0.001e9, 0.01e9, 0.1e9, 0.5e9], fwd_growth=0.6)
+    # net income distorted by non-cash items: much worse than operating loss
+    raw["inc_q"].loc["Net Income"] = [x * -6.0 * 1e7 for x in rev_q][::-1]
+    rep = health.assess("TINY", raw)
+    c = by_name(rep)
+    assert rep.stage == "growth"
+    assert c["Perlambatan Growth"].status == "ok", c["Perlambatan Growth"]
+    assert c["Tren Rugi Operasi (Op. Margin)"].status == "ok", c["Tren Rugi Operasi (Op. Margin)"]
+    assert "Operating Margin" not in c           # vs-average check skipped for growth stage
