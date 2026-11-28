@@ -1,0 +1,8 @@
+# Lock Streamlit's own theme so native widgets match the app's custom CSS
+# (otherwise phones in OS dark mode get dark alerts/tables with dark text).
+[theme]
+base = "light"
+primaryColor = "#16a34a"
+backgroundColor = "#f5f7fa"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#1e293b"

@@ -48,6 +48,7 @@ st.markdown(f"""
 <style>
     /* ── Global ── */
     .stApp {{ background: {_BG}; color: {_TEXT}; }}
+    header[data-testid="stHeader"] {{ background: {_BG}; }}
     section[data-testid="stSidebar"] {{ background: {_SIDEBAR}; border-right: 1px solid {_BORDER}; }}
     section[data-testid="stSidebar"] * {{ color: {_TEXT}; }}
     .stApp p, .stApp li, .stApp label {{ color: {_TEXT}; }}
@@ -123,6 +124,36 @@ st.markdown(f"""
     div[data-testid="stMetric"]       {{ background: {_METRIC}; border: 1px solid {_BORDER}; border-radius: 10px; padding: 12px 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }}
     div[data-testid="stMetric"] *     {{ color: {_TEXT} !important; }}
 
+    /* ── Health / DCA cards ── */
+    .hm-tiles {{ display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin:6px 0 14px; }}
+    @media (max-width: 640px) {{ .hm-tiles {{ grid-template-columns:repeat(2,minmax(0,1fr)); }} }}
+    .hm-tile {{ background:{_CARD}; border:1px solid {_BORDER}; border-radius:12px; padding:12px 14px; }}
+    .hm-tile-lbl {{ font-size:11px; font-weight:700; letter-spacing:.6px; text-transform:uppercase; color:{_SUBTEXT}; }}
+    .hm-tile-val {{ font-size:26px; font-weight:800; line-height:1.2; margin-top:2px; }}
+    .hm-banner {{ border-radius:12px; padding:12px 16px; margin:0 0 10px; border-left:5px solid; line-height:1.55; font-size:14px; }}
+    .hm-banner b.t {{ display:block; font-size:14px; margin-bottom:4px; }}
+    .hm-chip {{ display:inline-block; padding:2px 9px; margin:2px 4px 2px 0; border-radius:999px;
+               font-size:12px; font-weight:700; border:1px solid; white-space:nowrap; }}
+    .hm-grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(290px,1fr)); gap:12px; margin:8px 0 6px; }}
+    .hm-card {{ background:{_CARD}; border:1px solid {_BORDER}; border-radius:14px; padding:14px 16px;
+               border-top:4px solid; box-shadow:0 1px 3px rgba(0,0,0,.06); }}
+    .hm-card-hd {{ display:flex; justify-content:space-between; align-items:center; gap:8px; }}
+    .hm-tkr {{ font-size:20px; font-weight:900; color:{_TEXT}; letter-spacing:.3px; }}
+    .hm-badge {{ padding:4px 10px; border-radius:999px; font-size:12px; font-weight:800; white-space:nowrap; }}
+    .hm-sub {{ margin:6px 0 10px; font-size:12px; color:{_SUBTEXT}; }}
+    .hm-stats {{ display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-bottom:10px; }}
+    .hm-stat {{ background:{_BG}; border-radius:8px; padding:6px 8px; text-align:center; }}
+    .hm-stat-l {{ font-size:10px; color:{_SUBTEXT}; font-weight:700; text-transform:uppercase; letter-spacing:.4px; }}
+    .hm-stat-v {{ font-size:15px; font-weight:800; }}
+    .hm-why {{ font-size:12.5px; color:{_TEXT}; line-height:1.5; }}
+    .hm-checks {{ border:1px solid {_BORDER}; border-radius:12px; overflow:hidden; background:{_CARD}; }}
+    .hm-check {{ display:flex; gap:10px; padding:9px 12px; border-bottom:1px solid {_BORDER}; align-items:flex-start; }}
+    .hm-check:last-child {{ border-bottom:none; }}
+    .hm-check-ic {{ font-size:15px; line-height:1.4; }}
+    .hm-check-nm {{ font-size:13px; font-weight:700; color:{_TEXT}; }}
+    .hm-check-val {{ font-size:12.5px; font-weight:700; color:{_TEXT}; }}
+    .hm-check-dt {{ font-size:12px; color:{_SUBTEXT}; line-height:1.45; }}
+
     /* ── Dataframe / table ── */
     .stDataFrame {{ background: {_CARD}; }}
     iframe[title="st.dataframe"]      {{ background: {_CARD}; }}
@@ -186,10 +217,94 @@ def get_price_signal(ticker: str) -> health.PriceSignal:
     return health.price_signal(close)
 
 
+# Status palettes (light, dark): (background, border/accent, text)
+_TONES = {
+    "red":  (("#fef2f2", "#dc2626", "#991b1b"), ("#3b1111", "#f87171", "#fecaca")),
+    "warn": (("#fffbeb", "#d97706", "#92400e"), ("#3a2a0a", "#fbbf24", "#fde68a")),
+    "ok":   (("#f0fdf4", "#16a34a", "#166534"), ("#0c2e1a", "#4ade80", "#bbf7d0")),
+    "info": (("#eff6ff", "#2563eb", "#1e3a8a"), ("#0f1f3d", "#60a5fa", "#bfdbfe")),
+    "na":   (("#f8fafc", "#94a3b8", "#475569"), ("#1e293b", "#64748b", "#cbd5e1")),
+}
+_DCA_TONE = {
+    health.DCA_STRONG: "ok", health.DCA_BUY: "ok", health.DCA_CAUTION: "warn",
+    health.DCA_NORMAL: "na", health.DCA_STOP: "red", health.DCA_NA: "na",
+}
+
+
+def _tone(kind: str):
+    return _TONES.get(kind, _TONES["na"])[1 if _dark else 0]
+
+
+def _esc(x) -> str:
+    return _html.escape(str(x))
+
+
+def _chip(text: str, kind: str) -> str:
+    bg, bd, tx = _tone(kind)
+    return f'<span class="hm-chip" style="background:{bg};border-color:{bd};color:{tx}">{_esc(text)}</span>'
+
+
+def ui_banner(kind: str, title: str, body: str = "", chips: list[str] | None = None):
+    bg, bd, tx = _tone(kind)
+    chips_html = "".join(_chip(c, kind) for c in (chips or []))
+    st.markdown(
+        f'<div class="hm-banner" style="background:{bg};border-color:{bd};color:{tx}">'
+        f'<b class="t">{_esc(title)}</b>{chips_html}'
+        f'{"<div style=margin-top:4px>" + _esc(body) + "</div>" if body else ""}</div>',
+        unsafe_allow_html=True)
+
+
+def ui_tiles(items: list[tuple[str, str, str]]):
+    """items: (label, value, kind)"""
+    html = "".join(
+        f'<div class="hm-tile" style="border-top:3px solid {_tone(k)[1]}">'
+        f'<div class="hm-tile-lbl">{_esc(lbl)}</div>'
+        f'<div class="hm-tile-val" style="color:{_tone(k)[1]}">{_esc(val)}</div></div>'
+        for lbl, val, k in items)
+    st.markdown(f'<div class="hm-tiles">{html}</div>', unsafe_allow_html=True)
+
+
+def _pct_html(v) -> str:
+    if v is None:
+        return f'<span style="color:{_SUBTEXT}">–</span>'
+    c = "#16a34a" if v >= 0 else "#dc2626"
+    return f'<span style="color:{c}">{v:+.1f}%</span>'
+
+
+def dca_card_html(rep: health.HealthReport, px: health.PriceSignal, sig: str, why: str) -> str:
+    kind = _DCA_TONE.get(sig, "na")
+    bg, bd, tx = _tone(kind)
+    strong = sig == health.DCA_STRONG
+    badge_style = (f"background:{bd};color:#ffffff" if strong
+                   else f"background:{bg};color:{tx};border:1px solid {bd}")
+    fund_kind = rep.overall if rep.overall in _TONES else "na"
+    issues = "".join(_chip(f"{c.icon} {c.name}", c.status) for c in rep.issues[:3])
+    price = f"${px.price:,.2f}" if px.price else ""
+    return (
+        f'<div class="hm-card" style="border-top-color:{bd}">'
+        f'<div class="hm-card-hd"><span><span class="hm-tkr">{_esc(rep.ticker)}</span>'
+        f'<span style="margin-left:8px;font-size:13px;font-weight:700;color:{_SUBTEXT}">{price}</span></span>'
+        f'<span class="hm-badge" style="{badge_style}">{_esc(sig)}</span></div>'
+        f'<div class="hm-sub">{_chip(rep.label.split(" — ")[0], fund_kind)}'
+        f'{_chip(rep.stage_label, "na")}</div>'
+        f'<div class="hm-stats">'
+        f'<div class="hm-stat"><div class="hm-stat-l">Dari High</div><div class="hm-stat-v">{_pct_html(px.drawdown)}</div></div>'
+        f'<div class="hm-stat"><div class="hm-stat-l">1 Bulan</div><div class="hm-stat-v">{_pct_html(px.ret_1m)}</div></div>'
+        f'<div class="hm-stat"><div class="hm-stat-l">vs MA200</div><div class="hm-stat-v">{_pct_html(px.vs_ma200)}</div></div>'
+        f'</div>'
+        f'<div class="hm-why">{_esc(why)}</div>'
+        f'{"<div style=margin-top:8px>" + issues + "</div>" if issues else ""}'
+        f'</div>'
+    )
+
+
 def render_health_detail(rep: health.HealthReport):
-    rows = [{"": c.icon, "Cek": c.name, "Nilai": c.value, "Keterangan": c.detail}
-            for c in rep.checks]
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    rows = "".join(
+        f'<div class="hm-check"><div class="hm-check-ic">{c.icon}</div><div>'
+        f'<div class="hm-check-nm">{_esc(c.name)} · <span class="hm-check-val">{_esc(c.value)}</span></div>'
+        f'<div class="hm-check-dt">{_esc(c.detail)}</div></div></div>'
+        for c in rep.checks)
+    st.markdown(f'<div class="hm-checks">{rows}</div>', unsafe_allow_html=True)
 
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -1132,11 +1247,8 @@ ticker = manual_ticker if manual_ticker else (selected_ticker or "")
 if not ticker:
     # ── Fundamental Health Monitor (long-term holdings) ─────────────────────
     st.markdown("## 🩺 Fundamental Health Monitor")
-    st.caption("Portofolio jangka panjang (10+ tahun): yang dipantau adalah kesehatan bisnis, "
-               "bukan fluktuasi harga. Data laporan keuangan di-refresh tiap 6 jam. "
-               "Saham 🚀 Fase Growth (belum profitable, revenue tumbuh ≥ 20%) tidak dihukum karena "
-               "FCF/laba negatif — yang dinilai adalah apakah growth ≥ 25%, burn makin mengecil, "
-               "dan cash runway cukup.")
+    st.caption("Memantau kesehatan bisnis, bukan fluktuasi harga · refresh tiap 6 jam · "
+               "🚀 Fase Growth dinilai dari kecukupan growth & tren burn, bukan FCF negatif.")
     with st.spinner("🩺 Memeriksa fundamental holdings..."):
         health_reports = {}
         for _t in HOLDINGS:
@@ -1145,60 +1257,52 @@ if not ticker:
             except Exception as _e:
                 health_reports[_t] = health.HealthReport(_t)
 
-    _red  = [r for r in health_reports.values() if r.overall == "red"]
-    _warn = [r for r in health_reports.values() if r.overall == "warn"]
-    if _red:
-        st.error("🚨 **Fundamental rusak terdeteksi:** "
-                 + ", ".join(f"**{r.ticker}**" for r in _red)
-                 + " — tinjau ulang tesis investasi (bukan berarti harus jual, tapi wajib dicek).")
-    if _warn:
-        st.warning("⚠️ **Waspada:** " + ", ".join(f"**{r.ticker}**" for r in _warn)
-                   + " — ada tanda awal pelemahan, pantau earnings berikutnya.")
-    _na = [r for r in health_reports.values() if r.overall == "na"]
-    if _na:
-        st.warning("⚪ Data fundamental tidak bisa diambil untuk: "
-                   + ", ".join(f"**{r.ticker}**" for r in _na)
-                   + " — status kesehatan belum bisa dinilai.")
-    if not _red and not _warn and len(_na) < len(health_reports):
-        st.success("✅ Holdings lainnya tidak menunjukkan tanda kerusakan fundamental.")
-
     _order = {"red": 0, "warn": 1, "na": 2, "ok": 3}
+    _by = {k: [r.ticker for r in health_reports.values() if r.overall == k] for k in _order}
 
-    # ── 🛒 DCA signal: fundamental sehat + harga turun ───────────────────────
-    st.markdown("### 🛒 Sinyal DCA — fundamental sehat, harga sedang turun")
-    _dca_rows = []
+    _dca = []
     for r in health_reports.values():
         px = get_price_signal(r.ticker)
         sig, why = health.dca_signal(r, px)
-        _dca_rows.append({
-            "Ticker": r.ticker,
-            "Sinyal DCA": sig,
-            "Fundamental": r.label.split(" — ")[0],
-            "Fase": r.stage_label,
-            "Dari High 52w": f"{px.drawdown:+.1f}%" if px.drawdown is not None else "–",
-            "1 Bulan": f"{px.ret_1m:+.1f}%" if px.ret_1m is not None else "–",
-            "vs MA200": f"{px.vs_ma200:+.1f}%" if px.vs_ma200 is not None else "–",
-            "Alasan": why,
-            "Isu fundamental": " · ".join(f"{c.icon} {c.name}" for c in r.issues[:3]) or "–",
-            "_rank": health.DCA_RANK[sig],
-            "_dd": px.drawdown if px.drawdown is not None else 0,
-        })
-    _dca_df = pd.DataFrame(_dca_rows).sort_values(["_rank", "_dd"])
-    _cands = _dca_df[_dca_df["_rank"] <= 1]["Ticker"].tolist()
+        _dca.append((health.DCA_RANK[sig], px.drawdown if px.drawdown is not None else 0, r, px, sig, why))
+    _dca.sort(key=lambda x: (x[0], x[1]))
+    _cands = [x[2].ticker for x in _dca if x[0] <= 1]
+
+    ui_tiles([
+        ("🔴 Rusak", str(len(_by["red"])), "red"),
+        ("🟡 Waspada", str(len(_by["warn"])), "warn"),
+        ("🟢 Sehat", str(len(_by["ok"])), "ok"),
+        ("🛒 Kandidat DCA", str(len(_cands)), "info"),
+    ])
+    if _by["red"]:
+        ui_banner("red", "🚨 Fundamental rusak — tinjau ulang tesis",
+                  "Bukan berarti harus jual, tapi wajib dicek apakah isunya sementara atau permanen.",
+                  _by["red"])
+    if _by["warn"]:
+        ui_banner("warn", "⚠️ Waspada — tanda awal pelemahan",
+                  "Pantau laporan earnings berikutnya.", _by["warn"])
+    if _by["na"]:
+        ui_banner("na", "⚪ Data fundamental tidak tersedia", "Status belum bisa dinilai.", _by["na"])
+
+    # ── 🛒 DCA signal: fundamental sehat + harga turun ───────────────────────
+    st.markdown("### 🛒 Sinyal DCA")
     if _cands:
-        st.info("🛒 **Kandidat tambah DCA:** " + ", ".join(f"**{t}**" for t in _cands)
-                + " — fundamental lolos semua cek, harga sedang terdiskon.")
+        ui_banner("ok", "🛒 Kandidat tambah DCA",
+                  "Fundamental lolos semua cek dan harga sedang terdiskon.", _cands)
     else:
         st.caption("Belum ada holding dengan fundamental sehat yang sedang terdiskon — lanjutkan DCA rutin.")
-    st.dataframe(_dca_df.drop(columns=["_rank", "_dd"]), hide_index=True, use_container_width=True)
-    st.caption("Aturan: 🟢🟢 sehat & turun ≥30% dari high (atau ≥20% + di bawah MA200) · "
-               "🟢 sehat & turun ≥15% / di bawah MA200 / −10% sebulan · "
-               "🟡 ada tanda waspada, DCA porsi normal saja · ⛔ fundamental rusak, hentikan DCA "
-               "sampai tesis dicek ulang.")
+    st.markdown('<div class="hm-grid">' + "".join(dca_card_html(r, px, sig, why)
+                for _, _, r, px, sig, why in _dca) + "</div>", unsafe_allow_html=True)
+    with st.expander("ℹ️ Aturan sinyal DCA"):
+        st.markdown("- **🟢🟢 DCA Agresif** — sehat & turun ≥ 30% dari high 52w (atau ≥ 20% + di bawah MA200)\n"
+                    "- **🟢 Zona DCA** — sehat & turun ≥ 15%, di bawah MA200, atau −10% sebulan\n"
+                    "- **🟡 DCA hati-hati** — ada tanda waspada, DCA porsi normal saja\n"
+                    "- **⚪ DCA rutin** — sehat, harga dekat high\n"
+                    "- **⛔ Stop DCA** — fundamental rusak, hentikan sampai tesis dicek ulang")
 
     st.markdown("#### 🔎 Detail cek fundamental per saham")
     for r in sorted(health_reports.values(), key=lambda r: _order[r.overall]):
-        with st.expander(f"{r.label.split(' ')[0]} {r.ticker} · {r.stage_label} — detail cek"):
+        with st.expander(f"{r.label.split(' ')[0]} {r.ticker} · {r.stage_label}"):
             st.caption(f"**{r.stage_label}:** {r.stage_reason}")
             render_health_detail(r)
 
@@ -1926,10 +2030,10 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
     st.markdown(f"### 🩺 Fundamental Health — {health_rep.label}")
     st.caption(f"**{health_rep.stage_label}:** {health_rep.stage_reason}")
     if health_rep.overall == "red":
-        st.error("🚨 Ada tanda kerusakan fundamental. Untuk pegangan jangka panjang, "
-                 "pastikan isu di bawah bersifat sementara sebelum menambah posisi.")
+        ui_banner("red", "🚨 Ada tanda kerusakan fundamental",
+                  "Untuk pegangan jangka panjang, pastikan isu di bawah bersifat sementara sebelum menambah posisi.")
     elif health_rep.overall == "warn":
-        st.warning("⚠️ Ada tanda awal pelemahan fundamental — pantau earnings berikutnya.")
+        ui_banner("warn", "⚠️ Tanda awal pelemahan fundamental", "Pantau earnings berikutnya.")
     render_health_detail(health_rep)
     st.markdown("---")
     st.markdown("## 🤖 Multi-Agent Analysis")
