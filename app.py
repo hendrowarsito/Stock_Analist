@@ -1081,7 +1081,10 @@ if not ticker:
     # ── Fundamental Health Monitor (long-term holdings) ─────────────────────
     st.markdown("## 🩺 Fundamental Health Monitor")
     st.caption("Portofolio jangka panjang (10+ tahun): yang dipantau adalah kesehatan bisnis, "
-               "bukan fluktuasi harga. Data laporan keuangan di-refresh tiap 6 jam.")
+               "bukan fluktuasi harga. Data laporan keuangan di-refresh tiap 6 jam. "
+               "Saham 🚀 Fase Growth (belum profitable, revenue tumbuh ≥ 20%) tidak dihukum karena "
+               "FCF/laba negatif — yang dinilai adalah apakah growth ≥ 25%, burn makin mengecil, "
+               "dan cash runway cukup.")
     with st.spinner("🩺 Memeriksa fundamental holdings..."):
         health_reports = {}
         for _t in HOLDINGS:
@@ -1119,6 +1122,7 @@ if not ticker:
             "Ticker": r.ticker,
             "Sinyal DCA": sig,
             "Fundamental": r.label.split(" — ")[0],
+            "Fase": r.stage_label,
             "Dari High 52w": f"{px.drawdown:+.1f}%" if px.drawdown is not None else "–",
             "1 Bulan": f"{px.ret_1m:+.1f}%" if px.ret_1m is not None else "–",
             "vs MA200": f"{px.vs_ma200:+.1f}%" if px.vs_ma200 is not None else "–",
@@ -1142,7 +1146,8 @@ if not ticker:
 
     st.markdown("#### 🔎 Detail cek fundamental per saham")
     for r in sorted(health_reports.values(), key=lambda r: _order[r.overall]):
-        with st.expander(f"{r.label.split(' ')[0]} {r.ticker} — detail {len(r.checks)} cek"):
+        with st.expander(f"{r.label.split(' ')[0]} {r.ticker} · {r.stage_label} — detail cek"):
+            st.caption(f"**{r.stage_label}:** {r.stage_reason}")
             render_health_detail(r)
 
     st.markdown("---")
@@ -1867,6 +1872,7 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
     st.plotly_chart(render_chart(hist, ticker), use_container_width=True)
 
     st.markdown(f"### 🩺 Fundamental Health — {health_rep.label}")
+    st.caption(f"**{health_rep.stage_label}:** {health_rep.stage_reason}")
     if health_rep.overall == "red":
         st.error("🚨 Ada tanda kerusakan fundamental. Untuk pegangan jangka panjang, "
                  "pastikan isu di bawah bersifat sementara sebelum menambah posisi.")

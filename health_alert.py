@@ -46,7 +46,7 @@ def to_text(rows) -> str:
     out = [f"Fundamental Health & DCA — {datetime.now():%Y-%m-%d}", ""]
     for rep, px, sig, why in rows:
         dd = f"{px.drawdown:+.1f}%" if px.drawdown is not None else "–"
-        out.append(f"{rep.ticker:6} {rep.label:45} | {sig:18} | dari high {dd} | {why}")
+        out.append(f"{rep.ticker:6} {rep.label:45} | {rep.stage_label:20} | {sig:18} | dari high {dd} | {why}")
         for c in rep.issues:
             out.append(f"         {c.icon} {c.name}: {c.value} — {c.detail}")
     return "\n".join(out)
@@ -59,10 +59,10 @@ def to_html(rows) -> str:
     for rep, px, sig, why in rows:
         issues = "<br>".join(html.escape(f"{c.icon} {c.name}: {c.value} — {c.detail}") for c in rep.issues) or "–"
         dd = f"{px.drawdown:+.1f}%" if px.drawdown is not None else "–"
-        trs.append("<tr>" + cell(rep.ticker) + cell(rep.label) + cell(sig) + cell(dd) + cell(why)
+        trs.append("<tr>" + cell(rep.ticker) + cell(rep.label) + cell(rep.stage_label) + cell(sig) + cell(dd) + cell(why)
                    + f"<td style='padding:6px 10px;border:1px solid #e2e8f0;font-size:12px'>{issues}</td></tr>")
     head = "".join(f"<th style='padding:6px 10px;background:#f1f5f9;border:1px solid #e2e8f0'>{h}</th>"
-                   for h in ["Ticker", "Fundamental", "Sinyal DCA", "Dari High 52w", "Alasan", "Isu"])
+                   for h in ["Ticker", "Fundamental", "Fase", "Sinyal DCA", "Dari High 52w", "Alasan", "Isu"])
     return (f"<h2>🩺 Fundamental Health & 🛒 DCA — {datetime.now():%Y-%m-%d}</h2>"
             f"<table style='border-collapse:collapse;font-family:sans-serif;font-size:13px'>"
             f"<tr>{head}</tr>{''.join(trs)}</table>"

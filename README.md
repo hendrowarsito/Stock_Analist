@@ -34,6 +34,10 @@ Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
   gross & operating margin vs historis, FCF, laba bersih, dilusi saham, utang/cash runway,
   interest coverage, piutang vs revenue, dan revisi estimasi EPS analis.
   Status: 🟢 Sehat · 🟡 Waspada · 🔴 Fundamental Rusak (tinjau ulang tesis).
+- **Fase perusahaan otomatis**: 🚀 *Fase Growth* (FCF/laba negatif tapi revenue tumbuh ≥ 20%) dinilai
+  dari kecukupan growth (≥ 25% YoY sehat, < 15% merah), ekspektasi growth analis, tren cash burn &
+  kerugian (harus mengecil), dilusi (batas 5%/10%) dan cash runway — bukan dihukum karena FCF negatif.
+  🏛️ *Mapan* dinilai dengan standar profitabilitas biasa.
 - **Sinyal DCA**: menggabungkan kesehatan fundamental dengan penurunan harga
   (drawdown dari high 52 minggu, posisi vs MA200, return 1 bulan).
   🟢🟢 DCA Agresif · 🟢 Zona DCA · 🟡 DCA hati-hati · ⚪ DCA rutin · ⛔ Stop DCA.

@@ -36,6 +36,11 @@ CASH_LABELS  = ["Cash Cash Equivalents And Short Term Investments",
 DEBT_LABELS  = ["Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt"]
 AR_LABELS    = ["Accounts Receivable", "Receivables"]
 
+# Growth-stage thresholds (revenue YoY %)
+GROWTH_STAGE_MIN = 20     # unprofitable + growing ≥ this → judged as growth company
+GROWTH_OK = 25            # growth company: ≥ 25% YoY = adequate
+GROWTH_RED = 15           # growth company: < 15% YoY = growth no longer justifies burn
+
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
 OVERALL_LABEL = {
     "red":  "🔴 Fundamental Rusak — tinjau ulang tesis",
@@ -62,6 +67,12 @@ class Check:
 class HealthReport:
     ticker: str
     checks: list[Check] = field(default_factory=list)
+    stage: str = "mature"        # "growth" | "mature"
+    stage_reason: str = ""
+
+    @property
+    def stage_label(self) -> str:
+        return "🚀 Fase Growth" if self.stage == "growth" else "🏛️ Mapan/Profitable"
 
     @property
     def n_red(self) -> int:
@@ -97,7 +108,8 @@ class HealthReport:
 
     def to_text(self) -> str:
         """Plain-text summary (for LLM context / email)."""
-        lines = [f"FUNDAMENTAL HEALTH ({self.ticker}): {self.label}"]
+        lines = [f"FUNDAMENTAL HEALTH ({self.ticker}): {self.label}",
+                 f"  Stage: {self.stage_label} — {self.stage_reason}"]
         for c in self.checks:
             if c.status != "na":
                 lines.append(f"  {c.icon} {c.name}: {c.value} — {c.detail}")
@@ -159,7 +171,7 @@ def _grade(value, warn, red, higher_is_bad=True) -> str:
 
 
 # ── Individual checks ─────────────────────────────────────────────────────────
-def check_revenue_trend(rev_q, rev_a) -> Check:
+def check_revenue_trend(rev_q, rev_a, growth_stage: bool = False) -> Check:
     name = "Pertumbuhan Revenue"
     yoy = []                                  # per-quarter YoY, newest first
     if rev_q is not None:
@@ -180,6 +192,16 @@ def check_revenue_trend(rev_q, rev_a) -> Check:
                      f"Revenue turun YoY beruntun ({src}). Bisnis menyusut.")
     if latest < 0:
         return Check(name, "warn", f"{latest:+.1f}%", f"Revenue turun YoY ({src}).")
+    if growth_stage:
+        # A cash-burning company must grow fast enough to justify the burn.
+        if latest < GROWTH_RED:
+            return Check(name, "red", f"{latest:+.1f}%",
+                         f"Fase growth tapi revenue hanya tumbuh < {GROWTH_RED}% — "
+                         "tidak cukup untuk membenarkan cash burn.")
+        if latest < GROWTH_OK:
+            return Check(name, "warn", f"{latest:+.1f}%",
+                         f"Growth {GROWTH_RED}–{GROWTH_OK}%: kurang kencang untuk perusahaan yang masih burn cash.")
+        return Check(name, "ok", f"{latest:+.1f}%", f"Growth kuat (≥ {GROWTH_OK}%) sesuai fase growth.")
     return Check(name, "ok", f"{latest:+.1f}%", f"{src} masih tumbuh.")
 
 
@@ -253,7 +275,7 @@ def check_fcf(fcf_q, fcf_a, rev_q) -> Check:
     return Check(name, "ok", val, "FCF positif.")
 
 
-def check_dilution(shares_q, shares_a, dil_q) -> Check:
+def check_dilution(shares_q, shares_a, dil_q, warn=3, red=7) -> Check:
     name = "Dilusi Saham"
     chg = None
     for s, lag in ((shares_q, 4), (dil_q, 4), (shares_a, 1)):
@@ -263,9 +285,9 @@ def check_dilution(shares_q, shares_a, dil_q) -> Check:
                 break
     if chg is None:
         return _na(name)
-    st = _grade(chg, 3, 7)
+    st = _grade(chg, warn, red)
     msg = {"red": "Dilusi berat — porsi kepemilikan jangka panjang tergerus.",
-           "warn": "Jumlah saham naik > 3%/tahun (SBC/penerbitan saham).",
+           "warn": f"Jumlah saham naik > {warn}%/tahun (SBC/penerbitan saham).",
            "ok": "Jumlah saham stabil/buyback."}[st]
     return Check(name, st, f"{chg:+.1f}% YoY", msg)
 
@@ -366,6 +388,84 @@ def check_estimate_revisions(eps_trend: pd.DataFrame | None) -> Check:
     return Check(name, st, f"{chg:+.1f}% (90 hari)", msg)
 
 
+def _margin_trend(num_q, num_a, rev_q, rev_a):
+    """(current margin %, year-ago margin %, source) — TTM vs prior TTM, else annual."""
+    cur, prev = _ttm(num_q), _ttm(num_q, offset=4)
+    rc, rp = _ttm(rev_q), _ttm(rev_q, offset=4)
+    if None not in (cur, prev, rc, rp) and rc > 0 and rp > 0:
+        return cur / rc * 100, prev / rp * 100, "TTM vs TTM tahun lalu"
+    if num_a is not None and rev_a is not None:
+        m = (num_a / rev_a.reindex(num_a.index)).dropna()
+        m = m[rev_a.reindex(m.index) > 0] * 100
+        if len(m) >= 1 and cur is not None and rc and rc > 0:
+            return cur / rc * 100, float(m.iloc[-1]), "TTM vs FY terakhir"
+        if len(m) >= 2:
+            return float(m.iloc[-1]), float(m.iloc[-2]), "FY vs FY sebelumnya"
+    return None
+
+
+def _burn_check(name, what, num_q, num_a, rev_q, rev_a) -> Check:
+    """Growth-stage: negative margin is fine as long as it is improving (operating leverage)."""
+    t = _margin_trend(num_q, num_a, rev_q, rev_a)
+    if t is None:
+        return _na(name)
+    cur, prev, src = t
+    delta = cur - prev
+    val = f"{cur:+.1f}% (dari {prev:+.1f}%, {src})"
+    if cur >= 0:
+        return Check(name, "ok", val, f"{what} sudah positif.")
+    if delta >= 0:
+        return Check(name, "ok", val,
+                     f"{what} masih negatif tapi membaik {delta:+.1f} pp — skala bisnis mulai bekerja.")
+    st = _grade(-delta, 3, 15)
+    msg = {"red": f"{what} memburuk {delta:.1f} pp — makin besar, makin boros (tidak ada operating leverage).",
+           "warn": f"{what} memburuk {delta:.1f} pp dibanding tahun lalu.",
+           "ok": f"{what} relatif stabil ({delta:+.1f} pp)."}[st]
+    return Check(name, st, val, msg)
+
+
+def check_forward_growth(rev_est: pd.DataFrame | None, growth_stage: bool) -> Check:
+    name = "Ekspektasi Growth Analis (thn depan)"
+    if rev_est is None or not isinstance(rev_est, pd.DataFrame) or rev_est.empty \
+            or "growth" not in rev_est.columns:
+        return _na(name)
+    for period in ("+1y", "0y"):
+        if period in rev_est.index and not _isnan(rev_est.loc[period, "growth"]):
+            g = float(rev_est.loc[period, "growth"]) * 100
+            break
+    else:
+        return _na(name)
+    val = f"{g:+.1f}% revenue"
+    if growth_stage:
+        if g < GROWTH_RED:
+            return Check(name, "red", val, f"Analis memperkirakan growth < {GROWTH_RED}% — fase growth bisa berakhir sebelum profitable.")
+        if g < GROWTH_STAGE_MIN:
+            return Check(name, "warn", val, "Ekspektasi growth melambat di bawah 20%.")
+        return Check(name, "ok", val, "Analis memperkirakan growth tetap kuat.")
+    if g < 0:
+        return Check(name, "warn", val, "Analis memperkirakan revenue menyusut.")
+    return Check(name, "ok", val, "Ekspektasi revenue tumbuh.")
+
+
+def classify_stage(rev_q, rev_a, fcf_ttm, ni_ttm) -> tuple[str, str]:
+    """Growth stage = still burning cash / loss-making but with a high-growth history."""
+    unprofitable = (fcf_ttm is not None and fcf_ttm < 0) or (ni_ttm is not None and ni_ttm < 0)
+    yoy = None
+    if rev_q is not None and len(rev_q) >= 5:
+        yoy = _pct(float(rev_q.iloc[-1]), float(rev_q.iloc[-5]))
+    cagr = None
+    if rev_a is not None and len(rev_a) >= 3 and rev_a.iloc[0] > 0 and rev_a.iloc[-1] > 0:
+        cagr = ((float(rev_a.iloc[-1]) / float(rev_a.iloc[0])) ** (1 / (len(rev_a) - 1)) - 1) * 100
+    fast = max([x for x in (yoy, cagr) if x is not None], default=None)
+    if unprofitable and fast is not None and fast >= GROWTH_STAGE_MIN:
+        return "growth", (f"belum profitable/FCF negatif, revenue tumbuh {fast:.0f}% — "
+                          "dinilai dari kecukupan growth & tren burn, bukan dari FCF negatif.")
+    if unprofitable:
+        return "mature", ("belum profitable dan growth < 20% — tidak memenuhi syarat fase growth, "
+                          "jadi FCF/laba negatif dihitung sebagai kelemahan.")
+    return "mature", "profitable — dinilai dengan standar perusahaan mapan."
+
+
 # ── Main entry points ─────────────────────────────────────────────────────────
 def fetch_raw(ticker: str) -> dict:
     """Fetch all statements needed for the health check (network)."""
@@ -376,7 +476,7 @@ def fetch_raw(ticker: str) -> dict:
         ("inc_q", "quarterly_income_stmt"), ("inc_a", "income_stmt"),
         ("bs_q", "quarterly_balance_sheet"), ("bs_a", "balance_sheet"),
         ("cf_q", "quarterly_cashflow"), ("cf_a", "cashflow"),
-        ("eps_trend", "eps_trend"),
+        ("eps_trend", "eps_trend"), ("rev_est", "revenue_estimate"),
     ]:
         try:
             raw[key] = getattr(tk, attr)
@@ -414,20 +514,36 @@ def assess(ticker: str, raw: dict) -> HealthReport:
     if fcf_ttm is None and fcf_a is not None and len(fcf_a):
         fcf_ttm = float(fcf_a.iloc[-1])
 
-    rep = HealthReport(ticker)
+    ni_q, ni_a = _row(inc_q, NI_LABELS), _row(inc_a, NI_LABELS)
+    ni_ttm = _ttm(ni_q)
+    if ni_ttm is None and ni_a is not None and len(ni_a):
+        ni_ttm = float(ni_a.iloc[-1])
+    stage, why = classify_stage(rev_q, rev_a, fcf_ttm, ni_ttm)
+    growth = stage == "growth"
+
+    rep = HealthReport(ticker, stage=stage, stage_reason=why)
+    if growth:
+        cash_checks = [
+            _burn_check("Tren Cash Burn (FCF Margin)", "FCF margin", fcf_q, fcf_a, rev_q, rev_a),
+            _burn_check("Tren Kerugian (Net Margin)", "Net margin", ni_q, ni_a, rev_q, rev_a),
+        ]
+    else:
+        cash_checks = [check_fcf(fcf_q, fcf_a, rev_q), check_profit_flip(ni_q, ni_a)]
     rep.checks = [
-        check_revenue_trend(rev_q, rev_a),
+        check_revenue_trend(rev_q, rev_a, growth_stage=growth),
+        check_forward_growth(raw.get("rev_est"), growth),
         check_growth_decel(rev_q, rev_a),
         _margin_check("Gross Margin", _row(inc_q, GP_LABELS), _row(inc_a, GP_LABELS),
                       rev_q, rev_a, warn_pp=3, red_pp=7),
         _margin_check("Operating Margin", _row(inc_q, OPINC_LABELS), _row(inc_a, OPINC_LABELS),
                       rev_q, rev_a, warn_pp=5, red_pp=10),
-        check_fcf(fcf_q, fcf_a, rev_q),
-        check_profit_flip(_row(inc_q, NI_LABELS), _row(inc_a, NI_LABELS)),
+        *cash_checks,
         check_dilution(_row(bs_q, SHARES_LABELS), _row(bs_a, SHARES_LABELS),
-                       _row(inc_q, DIL_SHARES_LABELS)),
+                       _row(inc_q, DIL_SHARES_LABELS),
+                       *((5, 10) if growth else (3, 7))),
         check_leverage(cash, debt, ttm_or_annual(EBITDA_LABELS), fcf_ttm),
-        check_interest_cover(ttm_or_annual(EBIT_LABELS), ttm_or_annual(INT_LABELS)),
+        (_na("Interest Coverage", "tidak relevan untuk fase growth (laba operasi memang negatif) — lihat cash runway")
+         if growth else check_interest_cover(ttm_or_annual(EBIT_LABELS), ttm_or_annual(INT_LABELS))),
         check_receivables(_row(bs_q, AR_LABELS), rev_q),
         check_estimate_revisions(raw.get("eps_trend")),
     ]

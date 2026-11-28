@@ -111,3 +111,49 @@ def test_dca_signals():
     assert health.dca_signal(good, p_crash)[0] == health.DCA_STRONG
     assert health.dca_signal(bad, p_crash)[0] == health.DCA_STOP
     assert health.dca_signal(good, health.price_signal(None))[0] == health.DCA_NA
+
+
+def _growth_co(rev_q, fcf_margin_q, ni_margin_q, rev_a, cash=3e9, fwd_growth=0.35):
+    raw = make_raw(
+        rev_q=[x * 1e7 for x in rev_q], gp_q=[x * 0.75e7 for x in rev_q],
+        oi_q=[x * m * 1e7 for x, m in zip(rev_q, ni_margin_q)],
+        ni_q=[x * m * 1e7 for x, m in zip(rev_q, ni_margin_q)],
+        fcf_q=[x * m * 1e7 for x, m in zip(rev_q, fcf_margin_q)],
+        shares_q=[1e9, 1.01e9, 1.02e9, 1.03e9, 1.04e9, 1.05e9, 1.06e9, 1.07e9],
+        cash=cash, debt=0, ar_q=[x * 0.1e7 for x in rev_q],
+        rev_a=rev_a, gp_a=[x * 0.75 for x in rev_a], oi_a=[x * -0.2 for x in rev_a],
+        ni_a=[x * -0.2 for x in rev_a], fcf_a=[x * -0.2 for x in rev_a])
+    raw["rev_est"] = pd.DataFrame({"growth": [fwd_growth]}, index=["+1y"])
+    return raw
+
+
+def test_growth_company_burning_cash_but_improving_is_healthy():
+    # +40%/yr revenue, FCF & net margin negative but narrowing every quarter
+    rev_q = [100, 109, 118, 128, 140, 153, 166, 180]
+    m = [-0.40, -0.36, -0.32, -0.28, -0.24, -0.20, -0.16, -0.12]
+    rep = health.assess("GROW", _growth_co(rev_q, m, m, [2e9, 2.8e9, 3.9e9, 5.5e9]))
+    c = by_name(rep)
+    assert rep.stage == "growth", rep.stage_reason
+    assert c["Pertumbuhan Revenue"].status == "ok"
+    assert c["Tren Cash Burn (FCF Margin)"].status == "ok"
+    assert c["Tren Kerugian (Net Margin)"].status == "ok"
+    assert "Free Cash Flow" not in c and "Laba Bersih" not in c   # not penalised for FCF < 0
+    assert rep.overall == "ok", rep.to_text()
+
+
+def test_growth_company_with_slowing_growth_and_worsening_burn_is_red():
+    rev_q = [100, 110, 120, 130, 108, 117, 127, 140]       # latest YoY ~ +8%
+    m = [-0.10, -0.12, -0.14, -0.16, -0.20, -0.25, -0.30, -0.35]
+    rep = health.assess("FADE", _growth_co(rev_q, m, m, [2e9, 2.8e9, 3.9e9, 4.6e9],
+                                           cash=0.5e9, fwd_growth=0.08))
+    c = by_name(rep)
+    assert rep.stage == "growth"
+    assert c["Pertumbuhan Revenue"].status == "red"
+    assert c["Tren Cash Burn (FCF Margin)"].status in ("warn", "red")
+    assert c["Utang & Likuiditas"].status == "red"            # runway < 1 year
+    assert c["Ekspektasi Growth Analis (thn depan)"].status == "red"
+    assert rep.overall == "red"
+
+
+def test_profitable_company_is_mature_stage():
+    assert health.assess("GOOD", healthy()).stage == "mature"
