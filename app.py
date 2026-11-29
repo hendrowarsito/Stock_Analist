@@ -13,6 +13,7 @@ import html as _html
 
 import importlib
 
+import eps as eps_mod
 import health
 import portfolio
 
@@ -20,6 +21,7 @@ import portfolio
 # memory, so after a redeploy an old health.py/portfolio.py could still be loaded
 # (→ AttributeError on new names). Reloading them is cheap and keeps them in sync.
 health = importlib.reload(health)
+eps_mod = importlib.reload(eps_mod)
 portfolio = importlib.reload(portfolio)
 HOLDINGS, AVERAGE_COST = portfolio.HOLDINGS, portfolio.AVERAGE_COST
 
@@ -315,6 +317,124 @@ def render_health_detail(rep: health.HealthReport):
         f'<div class="hm-check-dt">{_esc(c.detail)}</div></div></div>'
         for c in rep.checks)
     st.markdown(f'<div class="hm-checks">{rows}</div>', unsafe_allow_html=True)
+
+
+# ── Price vs EPS (5 years, quarterly EPS annualised) ──────────────────────────
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def get_quarterly_eps(ticker: str):
+    try:
+        try:
+            ua = st.secrets.get("SEC_USER_AGENT", "")
+            if ua:
+                import os
+                os.environ["SEC_USER_AGENT"] = ua
+        except Exception:
+            pass
+        return eps_mod.load_quarterly_eps(ticker)
+    except Exception:
+        return pd.Series(dtype=float), "tidak tersedia"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_price_5y(ticker: str) -> pd.Series:
+    try:
+        h = yf.Ticker(ticker).history(period="5y", interval="1wk")["Close"].dropna()
+        if getattr(h.index, "tz", None) is not None:
+            h.index = h.index.tz_localize(None)
+        return h
+    except Exception:
+        return pd.Series(dtype=float)
+
+
+def _cagr(a, b, years):
+    if a is None or b is None or a <= 0 or b <= 0 or years <= 0:
+        return None
+    return ((b / a) ** (1 / years) - 1) * 100
+
+
+def render_price_vs_eps(ticker: str, key: str, allow_toggle: bool = True):
+    # The single-ticker view lives inside a button block: a widget there would trigger a
+    # rerun that wipes the analysis, so the method is fixed to TTM in that case.
+    method = "ttm" if not allow_toggle else st.radio(
+        "Cara menyetahunkan EPS",
+        options=["ttm", "x4"],
+        format_func=lambda m: {"ttm": "TTM (jumlah 4 kuartal terakhir)",
+                               "x4": "Run-rate (EPS kuartal × 4)"}[m],
+        horizontal=True, key=f"eps_m_{key}",
+    )
+    with st.spinner(f"📡 Mengambil histori EPS {ticker}..."):
+        q_eps, src = get_quarterly_eps(ticker)
+        price = get_price_5y(ticker)
+    if price.empty or q_eps is None or len(q_eps) < 4:
+        st.info(f"Data EPS/harga 5 tahun untuk **{ticker}** tidak tersedia (sumber: {src}).")
+        return
+
+    start = price.index.min()
+    ann = eps_mod.annualize(q_eps, method)
+    ann = ann[ann.index >= start - pd.Timedelta(days=95)]
+    q_win = q_eps[q_eps.index >= start - pd.Timedelta(days=95)]
+    if ann.empty:
+        st.info("Kuartal berurutan tidak cukup untuk menghitung EPS disetahunkan.")
+        return
+
+    # ── headline tiles ──
+    yrs = (price.index[-1] - price.index[0]).days / 365.25
+    p0, p1 = float(price.iloc[0]), float(price.iloc[-1])
+    e0, e1 = float(ann.iloc[0]), float(ann.iloc[-1])
+    e_yrs = (ann.index[-1] - ann.index[0]).days / 365.25
+    pc, ec = _cagr(p0, p1, yrs), _cagr(e0, e1, e_yrs)
+    pe = p1 / e1 if e1 > 0 else None
+    ui_tiles([
+        (f"Harga {yrs:.0f} thn", f"{(p1 / p0 - 1) * 100:+.0f}%", "info"),
+        ("CAGR harga", f"{pc:+.1f}%/th" if pc is not None else "–", "info"),
+        ("CAGR EPS", f"{ec:+.1f}%/th" if ec is not None
+            else ("Berbalik positif" if e0 <= 0 < e1 else "–"), "info"),
+        ("P/E saat ini", f"{pe:.1f}×" if pe else "n/a (EPS ≤ 0)", "info"),
+    ])
+
+    # ── chart: two panels on a shared time axis (no dual y-axis) ──
+    c_price = "#338ced" if _dark else "#257de0"
+    c_eps   = "#e76624" if _dark else "#f47230"
+    grid    = "#334155" if _dark else "#e2e8f0"
+    eps_lbl = "EPS TTM" if method == "ttm" else "EPS kuartal × 4"
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1,
+                        row_heights=[0.55, 0.45],
+                        subplot_titles=(f"Harga {ticker} (split-adjusted, mingguan)",
+                                        f"{eps_lbl} — disetahunkan dari laporan triwulan"))
+    fig.add_trace(go.Scatter(x=price.index, y=price.values, mode="lines", name="Harga",
+                             line=dict(color=c_price, width=2),
+                             hovertemplate="Harga: $%{y:,.2f}<extra></extra>"), row=1, col=1)
+    fig.add_trace(go.Bar(x=ann.index, y=ann.values, name=eps_lbl,
+                         marker=dict(color=c_eps, cornerradius=4),
+                         width=1000 * 3600 * 24 * 60,
+                         hovertemplate=f"{eps_lbl}: $%{{y:,.2f}}<extra></extra>"), row=2, col=1)
+    fig.add_hline(y=0, line=dict(color=_SUBTEXT, width=1), row=2, col=1)
+    fig.update_layout(
+        height=520, showlegend=False, hovermode="x unified", bargap=0.15,
+        paper_bgcolor=_CARD, plot_bgcolor=_CARD, font=dict(color=_TEXT, size=12),
+        margin=dict(l=10, r=10, t=40, b=10),
+        hoverlabel=dict(bgcolor=_CARD, font_color=_TEXT),
+    )
+    fig.update_xaxes(showgrid=False, linecolor=grid, range=[start, price.index[-1]])
+    fig.update_yaxes(gridcolor=grid, zeroline=False, tickprefix="$")
+    for a in fig.layout.annotations:
+        a.font = dict(size=12, color=_SUBTEXT)
+        a.x, a.xanchor = 0, "left"
+    st.plotly_chart(fig, use_container_width=True, key=f"eps_fig_{key}",
+                    config={"displayModeBar": False})
+
+    st.caption(
+        f"Sumber EPS: **{src}**. Cara baca: harga turun sementara EPS tetap naik → penurunan "
+        "kemungkinan karena sentimen/isu sesaat (valuasi makin murah). Harga turun bersama EPS → "
+        "penurunan didukung fundamental."
+    )
+    with st.expander("📋 Data EPS per kuartal"):
+        tbl = pd.DataFrame({
+            "Akhir kuartal": q_win.index.strftime("%Y-%m-%d"),
+            "EPS kuartal": q_win.values.round(2),
+            eps_lbl: [round(ann.get(d), 2) if d in ann.index else None for d in q_win.index],
+        }).iloc[::-1]
+        st.dataframe(tbl, hide_index=True, use_container_width=True)
 
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -1325,6 +1445,10 @@ if not ticker:
             st.caption(f"**{r.stage_label}:** {r.stage_reason}")
             render_health_detail(r)
 
+    st.markdown("### 📈 Harga vs EPS — 5 tahun")
+    _eps_t = st.selectbox("Pilih saham", list(HOLDINGS.keys()), key="eps_ticker_pf")
+    render_price_vs_eps(_eps_t, key="pf")
+
     st.markdown("---")
     # ── Portfolio Performance Dashboard ──────────────────────────────────────
     st.markdown("## 📈 Portfolio Performance")
@@ -2054,6 +2178,9 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
     elif health_rep.overall == "warn":
         ui_banner("warn", "⚠️ Tanda awal pelemahan fundamental", "Pantau earnings berikutnya.")
     render_health_detail(health_rep)
+
+    st.markdown("### 📈 Harga vs EPS — 5 tahun")
+    render_price_vs_eps(ticker, key="single", allow_toggle=False)
     st.markdown("---")
     st.markdown("## 🤖 Multi-Agent Analysis")
 
