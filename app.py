@@ -377,56 +377,99 @@ def render_price_vs_eps(ticker: str, key: str, allow_toggle: bool = True):
         st.info("Kuartal berurutan tidak cukup untuk menghitung EPS disetahunkan.")
         return
 
-    # ── headline tiles ──
-    yrs = (price.index[-1] - price.index[0]).days / 365.25
-    p0, p1 = float(price.iloc[0]), float(price.iloc[-1])
-    e0, e1 = float(ann.iloc[0]), float(ann.iloc[-1])
-    e_yrs = (ann.index[-1] - ann.index[0]).days / 365.25
-    pc, ec = _cagr(p0, p1, yrs), _cagr(e0, e1, e_yrs)
-    pe = p1 / e1 if e1 > 0 else None
-    ui_tiles([
-        (f"Harga {yrs:.0f} thn", f"{(p1 / p0 - 1) * 100:+.0f}%", "info"),
-        ("CAGR harga", f"{pc:+.1f}%/th" if pc is not None else "–", "info"),
-        ("CAGR EPS", f"{ec:+.1f}%/th" if ec is not None
-            else ("Berbalik positif" if e0 <= 0 < e1 else "–"), "info"),
-        ("P/E saat ini", f"{pe:.1f}×" if pe else "n/a (EPS ≤ 0)", "info"),
-    ])
-
-    # ── chart: two panels on a shared time axis (no dual y-axis) ──
     c_price = "#338ced" if _dark else "#257de0"
     c_eps   = "#e76624" if _dark else "#f47230"
     grid    = "#334155" if _dark else "#e2e8f0"
     eps_lbl = "EPS TTM" if method == "ttm" else "EPS kuartal × 4"
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1,
-                        row_heights=[0.55, 0.45],
-                        subplot_titles=(f"Harga {ticker} (split-adjusted, mingguan)",
-                                        f"{eps_lbl} — disetahunkan dari laporan triwulan"))
-    fig.add_trace(go.Scatter(x=price.index, y=price.values, mode="lines", name="Harga",
-                             line=dict(color=c_price, width=2),
-                             hovertemplate="Harga: $%{y:,.2f}<extra></extra>"), row=1, col=1)
-    fig.add_trace(go.Bar(x=ann.index, y=ann.values, name=eps_lbl,
-                         marker=dict(color=c_eps, cornerradius=4),
-                         width=1000 * 3600 * 24 * 60,
-                         hovertemplate=f"{eps_lbl}: $%{{y:,.2f}}<extra></extra>"), row=2, col=1)
-    fig.add_hline(y=0, line=dict(color=_SUBTEXT, width=1), row=2, col=1)
+    end = price.index[-1]
+    p1, e1 = float(price.iloc[-1]), float(ann.iloc[-1])
+
+    # Common base = first quarter (inside the window) with positive annualised EPS,
+    # because a % change from a negative/zero EPS is meaningless.
+    base_date, eps_base = None, None
+    for d, v in ann.items():
+        if v > 0:
+            base_date, eps_base = max(start, d), float(v)
+            break
+
+    if base_date is None or base_date >= end - pd.Timedelta(days=180):
+        # ── fallback: two panels on a shared time axis (EPS never positive) ──
+        st.caption("EPS disetahunkan belum pernah positif dalam periode ini, jadi kenaikan % tidak "
+                   "bisa dihitung — ditampilkan sebagai dua panel (harga & EPS dalam $).")
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.1,
+                            row_heights=[0.55, 0.45],
+                            subplot_titles=(f"Harga {ticker}", f"{eps_lbl} (disetahunkan)"))
+        fig.add_trace(go.Scatter(x=price.index, y=price.values, mode="lines", name="Harga",
+                                 line=dict(color=c_price, width=2),
+                                 hovertemplate="Harga: $%{y:,.2f}<extra></extra>"), row=1, col=1)
+        fig.add_trace(go.Bar(x=ann.index, y=ann.values, name=eps_lbl,
+                             marker=dict(color=c_eps, cornerradius=4), width=1000 * 3600 * 24 * 60,
+                             hovertemplate=f"{eps_lbl}: $%{{y:,.2f}}<extra></extra>"), row=2, col=1)
+        fig.add_hline(y=0, line=dict(color=_SUBTEXT, width=1), row=2, col=1)
+        fig.update_yaxes(tickprefix="$")
+        fig.update_layout(height=520, showlegend=False)
+        for an in fig.layout.annotations:
+            an.font = dict(size=12, color=_SUBTEXT)
+            an.x, an.xanchor = 0, "left"
+    else:
+        # ── one chart: % change of price and annualised EPS from the same base ──
+        p_base = float(price.asof(base_date)) if base_date > price.index[0] else float(price.iloc[0])
+        pr = price[price.index >= base_date]
+        pr_pct = (pr / p_base - 1) * 100
+        ep = ann[ann.index >= base_date]
+        if ep.empty or ep.index[0] > base_date:
+            ep = pd.concat([pd.Series({base_date: eps_base}), ep])
+        ep_pct = (ep / eps_base - 1) * 100
+        yrs = (end - base_date).days / 365.25
+        p_chg, e_chg = (p1 / p_base - 1) * 100, (e1 / eps_base - 1) * 100
+        pe0 = p_base / eps_base
+        pe1 = p1 / e1 if e1 > 0 else None
+
+        since = base_date.strftime("%b %Y")
+        ui_tiles([
+            (f"Harga sejak {since}", f"{p_chg:+.0f}%", "info"),
+            (f"{eps_lbl} sejak {since}", f"{e_chg:+.0f}%", "info"),
+            ("P/E awal", f"{pe0:.1f}×", "info"),
+            ("P/E sekarang", f"{pe1:.1f}×" if pe1 else "n/a (EPS ≤ 0)", "info"),
+        ])
+
+        fig = go.Figure()
+        fig.add_hline(y=0, line=dict(color=_SUBTEXT, width=1, dash="dot"))
+        fig.add_trace(go.Scatter(
+            x=pr_pct.index, y=pr_pct.values, mode="lines", name=f"Harga ({p_chg:+.0f}%)",
+            line=dict(color=c_price, width=2), customdata=pr.values,
+            hovertemplate="Harga: %{y:+.1f}% ($%{customdata:,.2f})<extra></extra>"))
+        fig.add_trace(go.Scatter(
+            x=ep_pct.index, y=ep_pct.values, mode="lines+markers", name=f"{eps_lbl} ({e_chg:+.0f}%)",
+            line=dict(color=c_eps, width=2),
+            marker=dict(size=8, color=c_eps, line=dict(color=_CARD, width=2)),
+            customdata=ep.values,
+            hovertemplate=f"{eps_lbl}: %{{y:+.1f}}% ($%{{customdata:,.2f}})<extra></extra>"))
+        fig.update_yaxes(ticksuffix="%")
+        fig.update_layout(
+            height=440,
+            title=dict(text=f"Kenaikan harga vs {eps_lbl} sejak {since} (%)",
+                       font=dict(size=13, color=_SUBTEXT), x=0, xanchor="left"),
+            legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0, xanchor="left",
+                        font=dict(color=_TEXT)),
+        )
+        st.caption(f"Periode {yrs:.1f} tahun · CAGR harga {_cagr(p_base, p1, yrs) or 0:+.1f}%/th · "
+                   + (f"CAGR EPS {_cagr(eps_base, e1, yrs):+.1f}%/th" if e1 > 0 else "EPS sekarang ≤ 0"))
+
     fig.update_layout(
-        height=520, showlegend=False, hovermode="x unified", bargap=0.15,
-        paper_bgcolor=_CARD, plot_bgcolor=_CARD, font=dict(color=_TEXT, size=12),
-        margin=dict(l=10, r=10, t=40, b=10),
+        hovermode="x unified", paper_bgcolor=_CARD, plot_bgcolor=_CARD,
+        font=dict(color=_TEXT, size=12), margin=dict(l=10, r=10, t=60, b=10),
         hoverlabel=dict(bgcolor=_CARD, font_color=_TEXT),
     )
-    fig.update_xaxes(showgrid=False, linecolor=grid, range=[start, price.index[-1]])
-    fig.update_yaxes(gridcolor=grid, zeroline=False, tickprefix="$")
-    for a in fig.layout.annotations:
-        a.font = dict(size=12, color=_SUBTEXT)
-        a.x, a.xanchor = 0, "left"
+    fig.update_xaxes(showgrid=False, linecolor=grid, range=[start, end])
+    fig.update_yaxes(gridcolor=grid, zeroline=False)
     st.plotly_chart(fig, use_container_width=True, key=f"eps_fig_{key}",
                     config={"displayModeBar": False})
 
     st.caption(
-        f"Sumber EPS: **{src}**. Cara baca: harga turun sementara EPS tetap naik → penurunan "
-        "kemungkinan karena sentimen/isu sesaat (valuasi makin murah). Harga turun bersama EPS → "
-        "penurunan didukung fundamental."
+        f"Sumber EPS: **{src}**. Cara baca: garis EPS di atas garis harga → valuasi (P/E) makin "
+        "murah; harga turun sementara EPS tetap naik → penurunan kemungkinan karena sentimen/isu "
+        "sesaat. Harga turun bersama EPS → penurunan didukung fundamental."
     )
     with st.expander("📋 Data EPS per kuartal"):
         tbl = pd.DataFrame({
