@@ -51,7 +51,7 @@ def broken():
         rev_q=[x * 1e7 for x in rev_q], gp_q=[r * g * 1e7 for r, g in zip(rev_q, gp)],
         oi_q=[x * 0.02e7 for x in rev_q], ni_q=[-1e8] * 8,
         fcf_q=[-2e8] * 8, shares_q=[1e9, 1.02e9, 1.04e9, 1.06e9, 1.08e9, 1.10e9, 1.13e9, 1.16e9],
-        cash=1e9, debt=3e9, ar_q=[x * 0.1e7 * (1 + i * 0.15) for i, x in enumerate(rev_q)],
+        cash=1e9, debt=3e9, ar_q=[x * 0.1e7 * (1 + i * 0.6) for i, x in enumerate(rev_q)],
         rev_a=[3.5e9, 4.5e9, 5.2e9, 4.6e9], gp_a=[2.45e9, 3.15e9, 3.6e9, 2.8e9],
         oi_a=[0.7e9, 0.9e9, 0.8e9, 0.1e9], ni_a=[0.5e9, 0.6e9, 0.3e9, -0.4e9],
         fcf_a=[0.6e9, 0.7e9, 0.2e9, -0.8e9], eps_now=0.5, eps_90=1.0)
@@ -219,3 +219,34 @@ def test_three_warnings_without_red_is_heavy_warn_not_broken():
     one_red = health.HealthReport("R", checks=[health.Check("r", "red", "", ""),
                                                health.Check("a", "ok", "", ""), health.Check("b", "ok", "", "")])
     assert one_red.overall == "red"
+
+
+def test_sec_diluted_shares_override_balance_sheet_jump():
+    # TSLA real case: BS shares +18.9% (unvested CEO award) but SEC diluted shares +0.4%
+    raw = healthy()
+    raw["bs_q"].loc["Ordinary Shares Number"] = [1.19e9] + [1.0e9] * 7
+    raw["dil_sec"] = pd.Series([3.526e9, 3.538e9, 3.540e9, 3.541e9],
+                               index=pd.to_datetime(["2025-09-30", "2026-03-31", "2026-06-30", "2026-09-30"]))
+    c = by_name(health.assess("TSLA", raw))["Dilusi Saham"]
+    assert c.status == "ok" and "SEC" in c.value, c
+
+
+def test_receivables_dso_jump_is_warn_with_neutral_message():
+    # HIMS real case: AR $41M→$428M while revenue $599M→$890M (DSO 6 → 44 days)
+    raw = healthy()
+    idx = raw["bs_q"].columns            # newest first
+    rev = [599e6, 610e6, 620e6, 630e6, 618e6, 608e6, 753e6, 890e6][::-1]
+    ar = [41e6, 40e6, 38e6, 36e6, 32e6, 150e6, 375e6, 428e6][::-1]
+    raw["inc_q"].loc["Total Revenue"] = rev
+    raw["bs_q"].loc["Accounts Receivable"] = ar
+    c = by_name(health.assess("AR", raw))["Kualitas Revenue (Piutang)"]
+    assert c.status == "warn", c
+    assert "DSO" in c.value
+
+
+def test_eps_revision_sign_flip_shows_absolute_and_caps_in_growth_stage():
+    trend = pd.DataFrame({"current": [-0.10], "90daysAgo": [0.42]}, index=["+1y"])
+    mature = health.check_estimate_revisions(trend, growth_stage=False)
+    growth = health.check_estimate_revisions(trend, growth_stage=True)
+    assert mature.status == "red" and "+0.42 → -0.10" in mature.value
+    assert growth.status == "warn"

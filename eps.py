@@ -24,7 +24,8 @@ import pandas as pd
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 EPS_TAGS = ["EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted", "EarningsPerShareBasic"]
-DEFAULT_UA = "StockAnalist/1.0 (personal research app; set SEC_USER_AGENT to override)"
+# SEC asks for "Name contact@email" — set SEC_USER_AGENT (Streamlit secret) to your own.
+DEFAULT_UA = "StockAnalist research-app admin@example.com"
 
 
 def _ua() -> str:
@@ -41,6 +42,43 @@ def _get_json(url: str) -> dict:
 def _cik_map() -> dict:
     data = _get_json(SEC_TICKERS_URL)
     return {v["ticker"].upper(): int(v["cik_str"]) for v in data.values()}
+
+
+@lru_cache(maxsize=64)
+def company_facts(cik: int) -> dict:
+    return _get_json(SEC_FACTS_URL.format(cik=cik))
+
+
+def parse_sec_diluted_shares(facts: dict, splits: pd.Series | None = None) -> pd.Series:
+    """Quarterly (3-month) weighted-average basic shares (diluted as fallback), split-adjusted."""
+    gaap = (facts or {}).get("facts", {}).get("us-gaap", {})
+    # Basic, not diluted: in loss quarters diluted == basic (anti-dilution), which makes a
+    # loss year look like a buyback vs a profitable year; basic also excludes unvested awards.
+    rows = None
+    for tag in ("WeightedAverageNumberOfSharesOutstandingBasic",
+                "WeightedAverageNumberOfDilutedSharesOutstanding"):
+        rows = gaap.get(tag, {}).get("units", {}).get("shares")
+        if rows:
+            break
+    if not rows:
+        return pd.Series(dtype=float)
+    df = pd.DataFrame(rows)
+    if not {"start", "end", "val", "filed"}.issubset(df.columns):
+        return pd.Series(dtype=float)
+    for c in ("start", "end", "filed"):
+        df[c] = pd.to_datetime(df[c], errors="coerce")
+    df = df.dropna(subset=["start", "end", "filed", "val"])
+    df = df[((df["end"] - df["start"]).dt.days >= 70) & ((df["end"] - df["start"]).dt.days <= 110)]
+    df = df.sort_values("filed").drop_duplicates("end", keep="last")
+    vals = [float(v) * split_factor_after(splits, f) for v, f in zip(df["val"], df["filed"])]
+    return pd.Series(vals, index=pd.DatetimeIndex(df["end"])).sort_index()
+
+
+def load_sec_diluted_shares(ticker: str, splits: pd.Series | None = None) -> pd.Series:
+    cik = cik_for(ticker)
+    if not cik:
+        return pd.Series(dtype=float)
+    return parse_sec_diluted_shares(company_facts(cik), splits)
 
 
 def cik_for(ticker: str) -> int | None:
@@ -161,8 +199,18 @@ def _from_income_stmt(tk) -> pd.Series:
     return pd.Series(dtype=float)
 
 
-def load_quarterly_eps(ticker: str, tk=None) -> tuple[pd.Series, str]:
-    """Return (quarterly EPS series, source label)."""
+def _sec_error(e: Exception) -> str:
+    import urllib.error
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (403, 429):
+            return (f"SEC menolak request (HTTP {e.code}) — isi SEC_USER_AGENT di Secrets "
+                    "dengan format \"Nama email@anda.com\"")
+        return f"SEC error HTTP {e.code}"
+    return f"SEC tidak bisa diakses ({type(e).__name__}: {str(e)[:80]})"
+
+
+def load_quarterly_eps(ticker: str, tk=None) -> tuple[pd.Series, str, str]:
+    """Return (quarterly EPS series, source label, note on why SEC was not used)."""
     if tk is None:
         import yfinance as yf
         tk = yf.Ticker(ticker)
@@ -172,18 +220,25 @@ def load_quarterly_eps(ticker: str, tk=None) -> tuple[pd.Series, str]:
     except Exception:
         pass
 
-    cik = cik_for(ticker)
-    if cik:
+    note = ""
+    if "." in ticker and not ticker.upper().endswith((".A", ".B")):
+        note = "saham non-AS — tidak ada di SEC"
+    else:
         try:
-            s = parse_edgar_quarterly(_get_json(SEC_FACTS_URL.format(cik=cik)), splits)
-            if len(s) >= 8:
-                return s, "SEC EDGAR (10-Q/10-K, diluted GAAP EPS)"
-        except Exception:
-            pass
+            cik = _cik_map().get(ticker.upper().replace(".", "-"))
+            if not cik:
+                note = "ticker tidak ditemukan di daftar SEC"
+            else:
+                s = parse_edgar_quarterly(company_facts(cik), splits)
+                if len(s) >= 8:
+                    return s, "SEC EDGAR (10-Q/10-K, diluted GAAP EPS)", ""
+                note = f"SEC hanya punya {len(s)} kuartal EPS untuk ticker ini"
+        except Exception as e:
+            note = _sec_error(e)
     s = _from_yahoo_earnings(tk)
     if len(s) >= 8:
-        return s, "Yahoo earnings history (Reported EPS)"
+        return s, "Yahoo earnings history (Reported EPS)", note
     s2 = _from_income_stmt(tk)
     if len(s2) > len(s):
-        return s2, "yfinance quarterly income statement (Diluted EPS)"
-    return s, "Yahoo earnings history (Reported EPS)" if len(s) else "tidak tersedia"
+        return s2, "yfinance quarterly income statement (Diluted EPS)", note
+    return s, ("Yahoo earnings history (Reported EPS)" if len(s) else "tidak tersedia"), note

@@ -320,19 +320,23 @@ def render_health_detail(rep: health.HealthReport):
 
 
 # ── Price vs EPS (5 years, quarterly EPS annualised) ──────────────────────────
-@st.cache_data(ttl=12 * 3600, show_spinner=False)
-def get_quarterly_eps(ticker: str):
+def _sec_user_agent() -> str:
     try:
-        try:
-            ua = st.secrets.get("SEC_USER_AGENT", "")
-            if ua:
-                import os
-                os.environ["SEC_USER_AGENT"] = ua
-        except Exception:
-            pass
-        return eps_mod.load_quarterly_eps(ticker)
+        return str(st.secrets.get("SEC_USER_AGENT", "") or "")
     except Exception:
-        return pd.Series(dtype=float), "tidak tersedia"
+        return ""
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def get_quarterly_eps(ticker: str, ua: str = "", rules: str = health.RULES_VERSION):
+    # `ua` is part of the cache key: adding/changing the SEC_USER_AGENT secret refetches
+    import os
+    if ua:
+        os.environ["SEC_USER_AGENT"] = ua
+    try:
+        return eps_mod.load_quarterly_eps(ticker)
+    except Exception as e:
+        return pd.Series(dtype=float), "tidak tersedia", f"{type(e).__name__}: {e}"
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -363,10 +367,10 @@ def render_price_vs_eps(ticker: str, key: str, allow_toggle: bool = True):
         horizontal=True, key=f"eps_m_{key}",
     )
     with st.spinner(f"📡 Mengambil histori EPS {ticker}..."):
-        q_eps, src = get_quarterly_eps(ticker)
+        q_eps, src, sec_note = get_quarterly_eps(ticker, _sec_user_agent())
         price = get_price_5y(ticker)
     if price.empty or q_eps is None or len(q_eps) < 4:
-        st.info(f"Data EPS/harga 5 tahun untuk **{ticker}** tidak tersedia (sumber: {src}).")
+        st.info(f"Data EPS/harga 5 tahun untuk **{ticker}** tidak tersedia (sumber: {src}{"; " + sec_note if sec_note else ""}).")
         return
 
     start = price.index.min()
@@ -467,7 +471,8 @@ def render_price_vs_eps(ticker: str, key: str, allow_toggle: bool = True):
                     config={"displayModeBar": False})
 
     st.caption(
-        f"Sumber EPS: **{src}**. Cara baca: garis EPS di atas garis harga → valuasi (P/E) makin "
+        f"Sumber EPS: **{src}**"
+        + (f" (SEC tidak dipakai: {sec_note})" if sec_note else "") + ". Cara baca: garis EPS di atas garis harga → valuasi (P/E) makin "
         "murah; harga turun sementara EPS tetap naik → penurunan kemungkinan karena sentimen/isu "
         "sesaat. Harga turun bersama EPS → penurunan didukung fundamental."
     )
@@ -1425,6 +1430,8 @@ if not ticker:
     if st.button("🔄 Refresh data fundamental", help="Ambil ulang laporan keuangan & harga (abaikan cache 6 jam)"):
         get_health.clear()
         get_price_signal.clear()
+        get_quarterly_eps.clear()
+        get_price_5y.clear()
     with st.spinner("🩺 Memeriksa fundamental holdings..."):
         health_reports = {}
         for _t in HOLDINGS:

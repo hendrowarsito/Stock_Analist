@@ -50,7 +50,8 @@ Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
   disetahunkan dari titik awal yang sama (kuartal pertama dengan EPS positif), plus P/E awal vs
   sekarang. Jika EPS belum pernah positif, otomatis tampil dua panel dalam $. EPS triwulan diambil dari **SEC EDGAR** (diluted GAAP EPS dari 10-Q/10-K,
   Q4 = FY − Q1..Q3, disesuaikan stock split), cadangan: riwayat EPS Yahoo. Pilihan TTM (4 kuartal)
-  atau run-rate (kuartal × 4). Opsional: set `SEC_USER_AGENT` di Secrets (format SEC: "Nama email").
+  atau run-rate (kuartal × 4). Disarankan: set `SEC_USER_AGENT` di Secrets dengan format SEC
+  `"Nama email@anda.com"`; alasan jika SEC tidak dipakai ditampilkan di bawah grafik.
 
 Holdings diatur di `portfolio.py`.
 

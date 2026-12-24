@@ -44,7 +44,7 @@ FLAT_BAND = 2             # |YoY| < 2% is treated as flat, not a decline
 
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
 # Bump whenever check logic/thresholds change: the app uses it as part of the cache key
-RULES_VERSION = "2026-11-28.3"
+RULES_VERSION = "2026-12-24.3"
 
 HEAVY_WARN = 3            # ≥ this many 🟡 (and no 🔴) → "Waspada berat"
 
@@ -302,13 +302,20 @@ def check_fcf(fcf_q, fcf_a, rev_q) -> Check:
     return Check(name, "ok", val, "FCF positif.")
 
 
-def check_dilution(shares_q, shares_a, dil_q, warn=3, red=7, dil_a=None) -> Check:
-    """Prefer weighted diluted average shares (income statement): balance-sheet share
-    counts can include issued-but-unvested restricted stock (e.g. CEO awards)."""
+def check_dilution(shares_q, shares_a, dil_q, warn=3, red=7, dil_a=None, dil_sec=None) -> Check:
+    """Prefer weighted diluted average shares (SEC filings, then income statement):
+    balance-sheet share counts can include issued-but-unvested restricted stock (e.g. CEO awards)."""
     name = "Dilusi Saham"
     chg, src = None, ""
-    for s, lag, label in ((dil_q, 4, "diluted avg shares"), (dil_a, 1, "diluted avg shares, tahunan"),
-                          (shares_q, 4, "saham beredar"), (shares_a, 1, "saham beredar, tahunan")):
+    if dil_sec is not None and len(dil_sec) >= 2:
+        now = dil_sec.index[-1]
+        prev = [d for d in dil_sec.index if abs((now - d).days - 365) <= 20]
+        if prev:
+            chg = _pct(float(dil_sec.iloc[-1]), float(dil_sec[prev[-1]]))
+            src = "rata-rata saham beredar, SEC"
+    fallbacks = ((dil_q, 4, "diluted avg shares"), (dil_a, 1, "diluted avg shares, tahunan"),
+                 (shares_q, 4, "saham beredar"), (shares_a, 1, "saham beredar, tahunan"))
+    for s, lag, label in (fallbacks if chg is None else ()):
         if s is not None and len(s) > lag:
             chg = _pct(float(s.iloc[-1]), float(s.iloc[-1 - lag]))
             if chg is not None:
@@ -383,22 +390,41 @@ def check_profit_flip(ni_q, ni_a) -> Check:
 
 
 def check_receivables(ar_q, rev_q) -> Check:
+    """Days sales outstanding (DSO) now vs a year ago — robust to tiny receivable bases."""
     name = "Kualitas Revenue (Piutang)"
-    if ar_q is None or rev_q is None or len(ar_q) < 5 or len(rev_q) < 5:
+    if ar_q is None or rev_q is None or len(ar_q) < 2 or len(rev_q) < 2:
         return _na(name)
-    ar_g = _pct(float(ar_q.iloc[-1]), float(ar_q.iloc[-5]))
-    rv_g = _pct(float(rev_q.iloc[-1]), float(rev_q.iloc[-5]))
-    if ar_g is None or rv_g is None:
+
+    def dso_at(d):
+        if d not in rev_q.index or rev_q[d] <= 0:
+            return None
+        return float(ar_q[d]) / float(rev_q[d]) * 91
+
+    common = [d for d in ar_q.index if d in rev_q.index]
+    if len(common) < 2:
         return _na(name)
-    gap = ar_g - rv_g
-    st = _grade(gap, 25, 50)
-    msg = {"red": "Piutang tumbuh jauh lebih cepat dari revenue — kemungkinan penjualan 'dipaksakan'.",
-           "warn": "Piutang tumbuh lebih cepat dari revenue.",
+    now = common[-1]
+    year_ago = [d for d in common if abs((now - d).days - 365) <= 45]
+    then = year_ago[-1] if year_ago else common[0]
+    d1, d0 = dso_at(now), dso_at(then)
+    if d1 is None or d0 is None:
+        return _na(name)
+    up = d1 - d0
+    val = f"DSO {d0:.0f} → {d1:.0f} hari"
+    if up >= 30 and d1 >= 60:
+        st = "red"
+    elif up >= 10 and d1 >= 20:
+        st = "warn"
+    else:
+        st = "ok"
+    msg = {"red": f"Waktu penagihan melonjak {up:.0f} hari — penagihan memburuk atau penjualan dipaksakan; cek 10-Q.",
+           "warn": f"Waktu penagihan naik {up:.0f} hari. Bisa karena model bisnis baru/akuisisi "
+                   "(mis. penjualan via mitra/asuransi) atau penagihan melambat — cek 10-Q.",
            "ok": "Piutang sejalan dengan revenue."}[st]
-    return Check(name, st, f"AR {ar_g:+.0f}% vs Rev {rv_g:+.0f}%", msg)
+    return Check(name, st, val, msg)
 
 
-def check_estimate_revisions(eps_trend: pd.DataFrame | None) -> Check:
+def check_estimate_revisions(eps_trend: pd.DataFrame | None, growth_stage: bool = False) -> Check:
     name = "Revisi Estimasi EPS (Analis)"
     if eps_trend is None or not isinstance(eps_trend, pd.DataFrame) or eps_trend.empty:
         return _na(name)
@@ -409,14 +435,25 @@ def check_estimate_revisions(eps_trend: pd.DataFrame | None) -> Check:
             break
     if row is None or "current" not in row or "90daysAgo" not in row:
         return _na(name)
-    chg = _pct(row["current"], row["90daysAgo"])
-    if chg is None:
+    cur, old = row["current"], row["90daysAgo"]
+    if _isnan(cur) or _isnan(old):
         return _na(name)
+    cur, old = float(cur), float(old)
+    # % change with a floor on the denominator: tiny/negative EPS makes raw % explode
+    chg = (cur - old) / max(abs(old), 0.10) * 100
+    val = f"{old:+.2f} → {cur:+.2f} (90 hari)"
     st = _grade(chg, -10, -20, higher_is_bad=False)
-    msg = {"red": "Analis memangkas estimasi laba > 20% dalam 90 hari — ada masalah nyata.",
+    flip = old > 0 >= cur
+    msg = {"red": ("Estimasi EPS berbalik dari untung ke rugi dalam 90 hari — ada masalah nyata."
+                   if flip else "Analis memangkas estimasi laba > 20% dalam 90 hari — ada masalah nyata."),
            "warn": "Estimasi laba diturunkan > 10% dalam 90 hari.",
            "ok": "Estimasi laba stabil/naik — penurunan harga kemungkinan bukan karena bisnis."}[st]
-    return Check(name, st, f"{chg:+.1f}% (90 hari)", msg)
+    if growth_stage and st == "red":
+        st = "warn"
+        msg = ("Estimasi EPS turun tajam" + (" (berbalik ke rugi)" if flip else "")
+               + ". Untuk fase growth EPS sering terdistorsi pos non-tunai — cek penyebabnya, "
+               "tapi yang utama tetap growth revenue & tren burn.")
+    return Check(name, st, val, msg)
 
 
 def _margin_trend(num_q, num_a, rev_q, rev_a):
@@ -517,6 +554,11 @@ def fetch_raw(ticker: str, tk=None) -> dict:
             raw[key] = getattr(tk, attr)
         except Exception:
             raw[key] = None
+    try:                                   # SEC diluted weighted shares (US filers only)
+        import eps
+        raw["dil_sec"] = eps.load_sec_diluted_shares(ticker, getattr(tk, "splits", None))
+    except Exception:
+        raw["dil_sec"] = None
     return raw
 
 
@@ -582,12 +624,12 @@ def assess(ticker: str, raw: dict) -> HealthReport:
         check_dilution(_row(bs_q, SHARES_LABELS), _row(bs_a, SHARES_LABELS),
                        _row(inc_q, DIL_SHARES_LABELS),
                        *((5, 10) if growth else (3, 7)),
-                       dil_a=_row(inc_a, DIL_SHARES_LABELS)),
+                       dil_a=_row(inc_a, DIL_SHARES_LABELS), dil_sec=raw.get("dil_sec")),
         check_leverage(cash, debt, ttm_or_annual(EBITDA_LABELS), fcf_ttm),
         (_na("Interest Coverage", "tidak relevan untuk fase growth (laba operasi memang negatif) — lihat cash runway")
          if growth else check_interest_cover(ttm_or_annual(EBIT_LABELS), ttm_or_annual(INT_LABELS))),
         check_receivables(_row(bs_q, AR_LABELS), rev_q),
-        check_estimate_revisions(raw.get("eps_trend")),
+        check_estimate_revisions(raw.get("eps_trend"), growth),
     ]
     return rep
 
