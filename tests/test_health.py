@@ -301,7 +301,6 @@ def test_stable_business_fair_price_not_capped():
     price = 230.0                       # ~P/E 16 on normalized earnings, below DCF moderate
     pe, basis = ci.pe(price)
     assert basis == "laba normal" and pe < health.PE_RICH
-    assert price <= ci.dcf(price).moderate
     rep = health.assess("X", healthy()); rep.cycle = ci
     sig, _ = health.dca_signal(rep, health.PriceSignal(price=price, drawdown=-35, ret_1m=-5, vs_ma200=-10))
     assert sig == health.DCA_STRONG
@@ -327,31 +326,80 @@ def test_parse_sec_annual_prefers_latest_restatement():
     assert list(a["rev"]) == [110]
 
 
-def test_dcf_scenarios_ordered_and_implied_growth_roundtrip():
-    om = [30] * 10; nm = [25] * 10
-    ci = health.assess_cycle(_cycle_annual(om, nm), 300e9, 90e9, 75e9, 10e9,
-                             sbc_ttm=5e9, net_cash=20e9, g_analyst=20.0)
-    d = ci.dcf()
-    assert d.bear < d.moderate < d.bull
-    # reference growth = min(analyst 20%, 5-y CAGR 10%) = 10%
-    assert abs(d.g_moderate - 5.0) < 1e-6 and abs(d.g_bull - 10.0) < 1e-6
-    # pricing exactly at the value of a constant 12% growth path implies ~12%
-    price = (health._dcf(70e9, [0.12] * 10) + 20e9) / 10e9
-    assert abs(ci.dcf(price).implied_g - 12.0) < 0.1
+def _val(**kw):
+    import valuation
+    base = dict(rev0=100e9, margin0=30.0, shares=10e9, net_cash=20e9,
+                est={"y1": (105e9, 110e9, 115e9), "y2": (110e9, 121e9, 132e9), "n": 30},
+                hist_median=25.0, hist_best=35.0, hist_years=10, sector="Technology", beta=1.0,
+                rf=0.04, s2c=2.0, s2c_why="test")
+    base.update(kw)
+    return valuation.build(**base)
 
 
-def test_price_above_bull_caps_to_routine_and_negative_owner_earnings_skips_dcf():
-    om = [30] * 10; nm = [25] * 10
-    ci = health.assess_cycle(_cycle_annual(om, nm), 300e9, 90e9, 75e9, 10e9,
-                             sbc_ttm=5e9, net_cash=0, g_analyst=10.0)
-    d = ci.dcf()
-    rep = health.assess("X", healthy()); rep.cycle = ci
-    px = health.PriceSignal(price=d.bull * 1.2, drawdown=-35, ret_1m=-5, vs_ma200=-10)
-    cap, reasons = health.cycle_risks(ci, px.price)
-    assert cap == health.DCA_NORMAL and any("bull" in r for r in reasons)
-    ci2 = health.assess_cycle(_cycle_annual(om, nm), 300e9, 90e9, 3e9, 10e9, sbc_ttm=5e9)
-    assert ci2.dcf(100.0) is None
-    assert any("owner earnings" in l for l in ci2.lines(100.0))
+def test_dcf_scenarios_ordered_and_every_assumption_explained():
+    v = _val()
+    assert 0 < v.bear < v.moderate < v.bull
+    # revenue levels from analysts: base year 1 = +10%, year 2 = +10% (121 / 110)
+    b = v.scenarios["base"]
+    assert abs(b.g[0] - 0.10) < 1e-9 and abs(b.g[1] - 0.10) < 1e-9 and abs(b.g[-1] - 0.03) < 1e-9
+    assert v.scenarios["bear"].m_target == 25.0           # back to 10-y median
+    assert v.scenarios["base"].m_target == 30.0           # TTM holds
+    assert v.scenarios["bull"].m_target == 35.0           # best year
+    # discount: 4% + adjusted beta 1.0 × 5%
+    assert abs(v.r - 0.09) < 1e-9
+    rows = v.assumption_rows()
+    assert all(r[4] for r in rows)                        # every driver has a reason
+    assert "30 analis" in rows[0][4]
+
+
+def test_implied_growth_roundtrip_and_sensitivity_monotonic():
+    v = _val()
+    m = v.scenarios["base"].m_target
+    price = v.value_at(18, m)
+    assert abs(v.implied_growth(price) - 18) < 0.1
+    assert v.value_at(10, m) < v.value_at(20, m)
+    assert v.value_at(15, 20) < v.value_at(15, 30)
+
+
+def test_higher_beta_means_higher_discount_and_lower_value():
+    assert _val(beta=2.0).moderate < _val(beta=0.8).moderate
+    assert _val(beta=5.0).r == 0.13                        # capped
+
+
+def test_loss_making_company_gets_sector_margin_and_speculative_flag():
+    v = _val(rev0=0.3e9, margin0=-150.0, est=None, g_hist=40.0, hist_median=-200.0, hist_best=-100.0,
+             sector="Healthcare", shares=1e9, net_cash=0.2e9)
+    assert v is not None and v.speculative
+    assert v.scenarios["base"].m_target == 15 and v.scenarios["base"].conv_years == 10
+    assert "sektor" in v.scenarios["base"].why_margin
+    rep = health.assess("X", healthy()); rep.val = v
+    cap, _ = health.cycle_risks(None, 1e6, v)              # speculative DCF never caps DCA
+    assert cap is None
+
+
+def test_peak_margin_base_case_reverts_halfway_and_thin_margin_recovers():
+    v = _val(margin0=65.0, hist_median=33.0, hist_best=65.0)
+    assert v.scenarios["base"].m_target == 49.0 and "puncak" in v.scenarios["base"].why_margin
+    v2 = _val(margin0=4.0, hist_median=8.0, hist_best=17.0)
+    assert v2.scenarios["base"].m_target == 8.0 and v2.scenarios["bear"].m_target == 4.0
+
+
+def test_price_above_bull_caps_to_routine():
+    v = _val()
+    rep = health.assess("X", healthy()); rep.val = v; rep.cycle = None
+    px = health.PriceSignal(price=v.bull * 1.2, drawdown=-35, ret_1m=-5, vs_ma200=-10)
+    sig, why = health.dca_signal(rep, px)
+    assert sig == health.DCA_NORMAL and "bull" in why
+    px2 = health.PriceSignal(price=v.bear * 0.9, drawdown=-35, ret_1m=-5, vs_ma200=-10)
+    assert health.dca_signal(rep, px2)[0] == health.DCA_STRONG
+
+
+def test_analyst_estimates_parsed_from_yahoo_frame():
+    est = pd.DataFrame({"avg": [52e9, 96e9], "low": [50e9, 80e9], "high": [56e9, 120e9],
+                        "numberOfAnalysts": [40, 38], "yearAgoRevenue": [34e9, 52e9]},
+                       index=["0y", "+1y"])
+    e = health._analyst_estimates(est)
+    assert e["y1"] == (50e9, 52e9, 56e9) and e["y2"] == (80e9, 96e9, 120e9) and e["n"] == 38
 
 
 def test_amortization_added_back_after_tax():
@@ -363,5 +411,4 @@ def test_amortization_added_back_after_tax():
     assert abs(adj.owner_earnings - (8e9 + 6e9 * 0.79 - 1e9)) < 1
     assert abs(adj.norm_net_margin - (8 + 6 * 0.79)) < 1e-6
     assert abs(adj.margin_median - 16) < 1e-6 and abs(adj.margin_now - 16) < 1e-6
-    assert adj.dcf().bear > base.dcf().bear
     assert any("amortisasi" in l for l in adj.lines(100.0))

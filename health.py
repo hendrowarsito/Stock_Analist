@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
+import valuation
+
 REV_LABELS   = ["Total Revenue", "Revenue", "Operating Revenue"]
 GP_LABELS    = ["Gross Profit"]
 OPINC_LABELS = ["Operating Income", "Total Operating Income As Reported"]
@@ -44,7 +46,7 @@ FLAT_BAND = 2             # |YoY| < 2% is treated as flat, not a decline
 
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
 # Bump whenever check logic/thresholds change: the app uses it as part of the cache key
-RULES_VERSION = "2026-12-24.8"
+RULES_VERSION = "2026-12-24.9"
 
 HEAVY_WARN = 3            # ≥ this many 🟡 (and no 🔴) → "Waspada berat"
 
@@ -75,53 +77,9 @@ PEAK_PP = 10               # op. margin ≥ median + 10 pp …
 PEAK_RATIO = 1.3           # … and ≥ 1.3× median → likely near the top of the cycle
 CYCLICAL_DROP = -40        # net income fell ≥ 40% in one year at least once
 PE_RICH, PE_VERY_RICH = 35, 50   # P/E on normalized earnings
-DCF_R, DCF_TG = 0.10, 0.03       # discount rate, terminal growth
 SBC_LABELS = ["Stock Based Compensation"]
 AMORT_LABELS = ["Amortization Of Intangibles"]
 TAX_RATE = 0.21                  # tax effect on the amortization add-back
-
-
-def _dcf(base: float, growths: list[float], r: float = DCF_R, tg: float = DCF_TG) -> float:
-    """PV of `base` grown by `growths` (one per year) plus a Gordon terminal value."""
-    v, cf = 0.0, base
-    for i, g in enumerate(growths, 1):
-        cf *= 1 + g
-        v += cf / (1 + r) ** i
-    return v + cf * (1 + tg) / (r - tg) / (1 + r) ** len(growths)
-
-
-@dataclass
-class DcfResult:
-    bear: float
-    moderate: float
-    bull: float
-    implied_g: float | None     # constant 10-y growth priced in (%), None without price
-    g_moderate: float           # %
-    g_bull: float               # %
-    basis: str                  # what drove the growth assumption
-
-    def zone(self, price: float | None) -> str:
-        """Short label for tables."""
-        if not price:
-            return "–"
-        if price <= self.bear:
-            return "🟢 < Bear"
-        if price <= self.moderate:
-            return "🟢 Wajar"
-        if price <= self.bull:
-            return "🟡 > Moderat"
-        return "🔴 > Bull"
-
-    def position(self, price: float | None) -> str:
-        if not price:
-            return ""
-        if price <= self.bear:
-            return "di bawah nilai skenario bear — margin of safety besar"
-        if price <= self.moderate:
-            return "antara bear dan moderat — harga wajar dengan margin of safety"
-        if price <= self.bull:
-            return "di atas moderat — harga sudah mengasumsikan growth tinggi"
-        return "di atas skenario bull — mahal bahkan dengan asumsi optimistis"
 
 
 @dataclass
@@ -142,59 +100,6 @@ class CycleInfo:
     net_cash: float | None = None
     g_analyst: float | None = None         # next-year revenue growth (consensus), %
     g_hist: float | None = None            # 5-y revenue CAGR, %
-
-    def value_at(self, g_pct: float, r: float = DCF_R) -> float | None:
-        """Per-share value for growth g% (5 y) then g/2 (5 y), discount r — for sensitivity tables."""
-        oe, sh = self.owner_earnings, self.shares
-        if not oe or oe <= 0 or not sh or r <= DCF_TG:
-            return None
-        g = g_pct / 100
-        return (_dcf(oe, [g] * 5 + [g / 2] * 5, r) + (self.net_cash or 0.0)) / sh
-
-    @property
-    def ni_gaap_ttm(self) -> float | None:
-        """TTM GAAP net income (before the amortization add-back)."""
-        if self.net_margin_now is None or not self.ttm_rev:
-            return None
-        return self.ttm_rev * self.net_margin_now / 100 - (self.amort_ttm or 0) * (1 - TAX_RATE)
-
-    def dcf(self, price: float | None = None) -> DcfResult | None:
-        """Bear / moderate / bull owner-earnings DCF per share (r=10%, terminal 3%).
-
-        Bear: earnings fall back to the 10-y median margin, then grow 3%/yr.
-        Moderate: half the reference growth (max 15%) for 5 y, then half that for 5 y.
-        Bull: full reference growth (max 30%) for 5 y, then half for 5 y.
-        Reference growth = the lower of consensus next-year revenue growth and 5-y CAGR.
-        """
-        oe, sh = self.owner_earnings, self.shares
-        if not oe or oe <= 0 or not sh:
-            return None
-        cands = [g for g in (self.g_analyst, self.g_hist) if g is not None]
-        ref = min(cands) if cands else 5.0
-        basis = ("min(estimasi analis, CAGR 5 th)" if len(cands) == 2 else
-                 "estimasi analis" if self.g_analyst is not None else
-                 "CAGR 5 th" if self.g_hist is not None else "default 5%")
-        gm = max(0.0, min(ref * 0.5, 15.0)) / 100
-        gb = max(0.0, min(ref, 30.0)) / 100
-        nc = self.net_cash or 0.0
-        norm = (self.ttm_rev * self.norm_net_margin / 100 - (self.sbc_ttm or 0)
-                if self.ttm_rev and self.norm_net_margin and self.norm_net_margin > 0 else None)
-        bear_base = min(oe, norm) if norm and norm > 0 else oe * 0.6
-        per = lambda v: (v + nc) / sh
-        res = DcfResult(
-            bear=per(_dcf(bear_base, [DCF_TG] * 10)),
-            moderate=per(_dcf(oe, [gm] * 5 + [gm / 2] * 5)),
-            bull=per(_dcf(oe, [gb] * 5 + [gb / 2] * 5)),
-            implied_g=None, g_moderate=gm * 100, g_bull=gb * 100, basis=basis)
-        if price:
-            target = price * sh - nc
-            lo, hi = -0.5, 1.5
-            if _dcf(oe, [hi] * 10) >= target:
-                for _ in range(60):
-                    mid = (lo + hi) / 2
-                    lo, hi = (mid, hi) if _dcf(oe, [mid] * 10) < target else (lo, mid)
-                res.implied_g = mid * 100
-        return res
 
     @property
     def peak_margin(self) -> bool:
@@ -243,17 +148,6 @@ class CycleInfo:
         if self.amort_ttm and self.ttm_rev and self.amort_ttm >= 0.01 * self.ttm_rev:
             out.append(f"Laba disesuaikan: + amortisasi aset akuisisi ${self.amort_ttm / 1e9:,.1f}B/th "
                        f"(non-tunai, setelah pajak {TAX_RATE:.0%})")
-        d = self.dcf(price)
-        if d is None and self.owner_earnings is not None and self.owner_earnings <= 0:
-            out.append("DCF tidak dihitung: owner earnings (laba bersih + amortisasi − kompensasi saham) "
-                       "masih ≤ 0 — laba belum cukup menutup biaya SBC")
-        if d:
-            out.append(f"DCF/saham: bear ${d.bear:,.0f} · moderat ${d.moderate:,.0f} "
-                       f"(growth {d.g_moderate:.0f}%) · bull ${d.bull:,.0f} (growth {d.g_bull:.0f}%)")
-            if price:
-                ig = f"; harga ini mengasumsikan growth {d.implied_g:.0f}%/th selama 10 th" \
-                    if d.implied_g is not None else ""
-                out.append(f"Harga ${price:,.2f} {d.position(price)}{ig}")
         return out
 
 
@@ -317,6 +211,7 @@ class HealthReport:
     stage: str = "mature"        # "growth" | "mature" | "stalled"
     stage_reason: str = ""
     cycle: CycleInfo | None = None
+    val: valuation.Valuation | None = None
 
     @property
     def stage_label(self) -> str:
@@ -366,6 +261,8 @@ class HealthReport:
                 lines.append(f"  {c.icon} {c.name}: {c.value} — {c.detail}")
         if self.cycle:
             lines.append("  Siklus & valuasi: " + "; ".join(self.cycle.lines(price)))
+        if self.val:
+            lines.append("  DCF (revenue-driven): " + "; ".join(self.val.lines(price)))
         return "\n".join(lines)
 
 
@@ -833,7 +730,40 @@ def fetch_raw(ticker: str, tk=None) -> dict:
         raw["sec_annual"] = eps.load_sec_annual(ticker)
     except Exception:
         raw["sec_annual"] = None
+    import time
+    for attempt in range(2):            # Yahoo intermittently answers 401/429 — retry once
+        try:
+            info = tk.info or {}
+            raw["info"] = {"beta": info.get("beta"), "sector": info.get("sector")}
+        except Exception:
+            raw["info"] = {}
+        if not isinstance(raw.get("rev_est"), pd.DataFrame) or raw["rev_est"].empty:
+            try:
+                raw["rev_est"] = tk.revenue_estimate
+            except Exception:
+                raw["rev_est"] = None
+        if raw["info"].get("sector") and isinstance(raw.get("rev_est"), pd.DataFrame):
+            break
+        if attempt == 0:
+            time.sleep(1.5)
+    raw["rf"] = risk_free_rate()
     return raw
+
+
+_RF_CACHE: dict = {}
+
+
+def risk_free_rate() -> float | None:
+    """10-y US Treasury yield (fraction) from Yahoo ^TNX, cached per day."""
+    day = pd.Timestamp.now().strftime("%Y-%m-%d")
+    if day not in _RF_CACHE:
+        try:
+            import yfinance as yf
+            c = yf.Ticker("^TNX").history(period="10d")["Close"].dropna()
+            _RF_CACHE[day] = float(c.iloc[-1]) / 100 if len(c) else None
+        except Exception:
+            _RF_CACHE[day] = None
+    return _RF_CACHE[day]
 
 
 def assess(ticker: str, raw: dict) -> HealthReport:
@@ -907,37 +837,155 @@ def assess(ticker: str, raw: dict) -> HealthReport:
     # P/E-based valuation only makes sense for profitable (mature) companies
     rep.cycle = (_cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q, cf_q, cf_a, cash, debt)
                  if stage == "mature" else None)
+    rep.val = _valuation_from_raw(raw, inc_q, inc_a, rev_q, rev_a, cf_q, cf_a, cash, debt, growth)
     return rep
+
+
+def _annual_frame(raw, inc_a, rev_a, cf_a) -> tuple[pd.DataFrame | None, str]:
+    """Annual rev/opinc/ni/amort history: SEC 10-K when available, else Yahoo annual."""
+    annual, src = raw.get("sec_annual"), "SEC 10-K"
+    if annual is None or not isinstance(annual, pd.DataFrame) or len(annual.dropna(subset=["rev"])) < 4:
+        annual = pd.DataFrame({"rev": rev_a, "opinc": _row(inc_a, OPINC_LABELS),
+                               "ni": _row(inc_a, NI_LABELS),
+                               "amort": _row(cf_a, AMORT_LABELS)}) if rev_a is not None else None
+        src = "Yahoo (tahunan)"
+    # fill fiscal years SEC left untagged with Yahoo's annual cash-flow amortization (by year)
+    y_am = _row(cf_a, AMORT_LABELS)
+    if annual is not None and y_am is not None and len(y_am):
+        annual = annual.copy()
+        if "amort" not in annual:
+            annual["amort"] = float("nan")
+        by_year = {d.year: abs(float(v)) for d, v in y_am.items()}
+        annual["amort"] = [v if pd.notna(v) else by_year.get(d.year, float("nan"))
+                           for d, v in zip(annual.index, annual["amort"])]
+    return annual, src
+
+
+def _shares(raw, inc_q, inc_a) -> float | None:
+    dil = raw.get("dil_sec")
+    if dil is not None and len(dil):
+        return float(dil.iloc[-1])
+    sq = _row(inc_q, DIL_SHARES_LABELS)
+    if sq is None:
+        sq = _row(inc_a, DIL_SHARES_LABELS)
+    return float(sq.iloc[-1]) if sq is not None and len(sq) else None
+
+
+def _amort_ttm(cf_q, annual) -> float | None:
+    amort = _ttm(_row(cf_q, AMORT_LABELS))
+    if amort is None and annual is not None and "amort" in annual:
+        am_a = annual["amort"].dropna()
+        # latest fiscal year as TTM proxy (amortization schedules move slowly)
+        if len(am_a) and (pd.Timestamp.now() - am_a.index[-1]).days <= 460:
+            amort = float(am_a.iloc[-1])
+    return abs(amort) if amort else None
+
+
+def _analyst_estimates(est) -> dict | None:
+    """Yahoo revenue_estimate → {"y1": (low, avg, high), "y2": (...), "n": analysts}: revenue ($)
+    for the current and next fiscal year."""
+    if not isinstance(est, pd.DataFrame) or not {"low", "avg", "high"} <= set(est.columns):
+        return None
+    if "0y" not in est.index or "+1y" not in est.index:
+        return None
+    try:
+        r0, r1 = est.loc["0y"], est.loc["+1y"]
+        y1 = tuple(float(r0[k]) for k in ("low", "avg", "high"))
+        y2 = tuple(float(r1[k]) for k in ("low", "avg", "high"))
+        if min(y1 + y2) <= 0:
+            return None
+        if any(_isnan(x) for x in y1 + y2):
+            return None
+        n = r1.get("numberOfAnalysts")
+        return {"y1": y1, "y2": y2, "n": int(n) if n is not None and not _isnan(n) else None}
+    except Exception:
+        return None
+
+
+def _sales_to_capital(cf_a, rev_a, annual) -> tuple[float | None, str]:
+    """Revenue added per $1 of net reinvestment (capex − depreciation + working capital), from
+    the last years of cash-flow statements."""
+    capex, da, wc = (_row(cf_a, CAPEX_LABELS), _row(cf_a, ["Depreciation And Amortization",
+                                                            "Depreciation Amortization Depletion"]),
+                     _row(cf_a, ["Change In Working Capital"]))
+    if capex is None or rev_a is None or len(rev_a) < 3:
+        return None, ""
+    am = _row(cf_a, AMORT_LABELS)
+    yrs = [d for d in capex.index if d in rev_a.index][-3:]      # reinvestment years
+    if len(yrs) < 2:
+        return None, ""
+    reinv = 0.0
+    for d in yrs:
+        dep = float(da.get(d, 0.0)) if da is not None else 0.0
+        dep -= abs(float(am.get(d, 0.0))) if am is not None else 0.0   # acquired-intangible amortization is not upkeep
+        chg = float(wc.get(d, 0.0)) if wc is not None else 0.0
+        reinv += abs(float(capex[d])) - max(dep, 0.0) - chg            # cash used by working capital is negative
+    prev = [d for d in rev_a.index if d < yrs[0]]
+    if not prev:
+        return None, ""
+    d_rev = float(rev_a[yrs[-1]]) - float(rev_a[prev[-1]])
+    n = len(yrs)
+    if d_rev <= 0:
+        return None, f"Revenue tidak tumbuh {n} th terakhir — rasio histori tidak bermakna."
+    if reinv <= 0:
+        return valuation.S2C_MAX, (f"{n} th terakhir revenue naik ${d_rev / 1e9:,.1f}B hampir tanpa investasi bersih "
+                                   f"→ dibatasi ${1 / valuation.S2C_MAX:.2f} per $1 revenue.")
+    s2c = d_rev / reinv
+    note = ""
+    if s2c < valuation.S2C_MIN or s2c > valuation.S2C_MAX:
+        note = f" (dibatasi {valuation.S2C_MIN}–{valuation.S2C_MAX}×)"
+    return s2c, (f"Histori {n} th: revenue naik ${d_rev / 1e9:,.1f}B dengan investasi bersih ${reinv / 1e9:,.1f}B "
+                 f"(capex − depresiasi + modal kerja) → {s2c:.1f}× revenue per $1 modal{note}.")
+
+
+def _valuation_from_raw(raw, inc_q, inc_a, rev_q, rev_a, cf_q, cf_a, cash, debt, growth_stage):
+    try:
+        annual, _ = _annual_frame(raw, inc_a, rev_a, cf_a)
+        opq, rq = _align(_row(inc_q, OPINC_LABELS), rev_q)
+        rev0 = _ttm(rq) or _ttm(rev_q)
+        op0 = _ttm(opq)
+        if (rev0 is None or op0 is None) and rev_a is not None and len(rev_a):
+            oa = _row(inc_a, OPINC_LABELS)
+            rev0 = float(rev_a.iloc[-1])
+            op0 = float(oa.iloc[-1]) if oa is not None and len(oa) else None
+        if not rev0 or op0 is None:
+            return None
+        amort = _amort_ttm(cf_q, annual) or 0.0
+        margin0 = (op0 + amort) / rev0 * 100
+        med = best = g_hist = None
+        yrs = 0
+        if annual is not None and "opinc" in annual:
+            a = annual.dropna(subset=["rev", "opinc"])
+            a = a[a["rev"] > 0].tail(CYCLE_YEARS)
+            if len(a):
+                am = a["amort"].fillna(0).abs() if "amort" in a else 0.0
+                om = (a["opinc"] + am) / a["rev"] * 100
+                yrs = len(om)
+                if yrs >= 3:
+                    med, best = float(om.median()), float(om.max())
+            r5 = annual["rev"].dropna().tail(6)
+            if len(r5) >= 4 and r5.iloc[0] > 0:
+                g_hist = ((float(r5.iloc[-1]) / float(r5.iloc[0])) ** (1 / (len(r5) - 1)) - 1) * 100
+        s2c, s2c_why = _sales_to_capital(cf_a, rev_a, annual)
+        info = raw.get("info") or {}
+        nc = (cash or 0.0) - (debt or 0.0) if cash is not None else 0.0
+        return valuation.build(
+            rev0=rev0, margin0=margin0, shares=_shares(raw, inc_q, inc_a), net_cash=nc,
+            est=_analyst_estimates(raw.get("rev_est")), g_hist=g_hist, hist_median=med,
+            hist_best=best, hist_years=yrs, sector=info.get("sector"), beta=info.get("beta"),
+            rf=raw.get("rf"), s2c=s2c, s2c_why=s2c_why, growth_stage=growth_stage)
+    except Exception:
+        return None
 
 
 def _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q, cf_q=None, cf_a=None,
                     cash=None, debt=None) -> CycleInfo | None:
     try:
-        annual, src = raw.get("sec_annual"), "SEC 10-K"
-        if annual is None or not isinstance(annual, pd.DataFrame) or len(annual.dropna(subset=["rev"])) < 4:
-            annual = pd.DataFrame({"rev": rev_a, "opinc": _row(inc_a, OPINC_LABELS),
-                                   "ni": _row(inc_a, NI_LABELS),
-                                   "amort": _row(cf_a, AMORT_LABELS)}) if rev_a is not None else None
-            src = "Yahoo (tahunan)"
-        # fill fiscal years SEC left untagged with Yahoo's annual cash-flow amortization (by year)
-        y_am = _row(cf_a, AMORT_LABELS)
-        if annual is not None and y_am is not None and len(y_am):
-            annual = annual.copy()
-            if "amort" not in annual:
-                annual["amort"] = float("nan")
-            by_year = {d.year: abs(float(v)) for d, v in y_am.items()}
-            annual["amort"] = [v if pd.notna(v) else by_year.get(d.year, float("nan"))
-                               for d, v in zip(annual.index, annual["amort"])]
+        annual, src = _annual_frame(raw, inc_a, rev_a, cf_a)
         opq, rq = _align(_row(inc_q, OPINC_LABELS), rev_q)
         niq, rq2 = _align(ni_q, rev_q)
         ttm_rev = _ttm(rq) or _ttm(rq2) or _ttm(rev_q)
-        dil = raw.get("dil_sec")
-        shares = float(dil.iloc[-1]) if dil is not None and len(dil) else None
-        if shares is None:
-            sq = _row(inc_q, DIL_SHARES_LABELS)
-            if sq is None:
-                sq = _row(inc_a, DIL_SHARES_LABELS)
-            shares = float(sq.iloc[-1]) if sq is not None and len(sq) else None
+        shares = _shares(raw, inc_q, inc_a)
         sbc = _ttm(_row(cf_q, SBC_LABELS))
         if sbc is None:
             sa = _row(cf_a, SBC_LABELS)
@@ -950,12 +998,7 @@ def _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q, cf_q=None, cf_a=None,
                     g_an = float(est.loc[per, "growth"]) * 100
                     break
         nc = (cash or 0.0) - (debt or 0.0) if cash is not None else None
-        amort = _ttm(_row(cf_q, AMORT_LABELS))
-        if amort is None and annual is not None and "amort" in annual:
-            am_a = annual["amort"].dropna()
-            # latest fiscal year as TTM proxy (amortization schedules move slowly)
-            if len(am_a) and (pd.Timestamp.now() - am_a.index[-1]).days <= 460:
-                amort = float(am_a.iloc[-1])
+        amort = _amort_ttm(cf_q, annual)
         return assess_cycle(annual, ttm_rev, _ttm(opq), _ttm(niq), shares, src,
                             sbc_ttm=sbc, net_cash=nc, g_analyst=g_an, amort_ttm=amort)
     except Exception:
@@ -1032,37 +1075,39 @@ def dca_signal(rep: HealthReport, px: PriceSignal) -> tuple[str, str]:
         sig, msg = DCA_BUY, f"Fundamental sehat, harga sedang turun ({why})."
     else:
         return DCA_NORMAL, f"Fundamental sehat, harga dekat high ({dd:.0f}%)."
-    return _apply_cycle_cap(sig, msg, rep.cycle, px.price)
+    return _apply_cycle_cap(sig, msg, rep.cycle, px.price, rep.val)
 
 
-def cycle_risks(ci: CycleInfo | None, price: float | None) -> tuple[str | None, list[str]]:
+def cycle_risks(ci: CycleInfo | None, price: float | None,
+                val: valuation.Valuation | None = None) -> tuple[str | None, list[str]]:
     """(tier cap or None, reasons) from cycle & valuation — never flags the business as broken."""
-    if ci is None:
-        return None, []
-    pe, basis = ci.pe(price)
     reasons = []
-    if ci.peak_cycle:
-        reasons.append(f"laba kemungkinan di puncak siklus (margin operasi {ci.margin_now:.0f}% vs "
-                       f"median {ci.years} th {ci.margin_median:.0f}%, laba operasi pernah turun "
-                       f"{ci.worst_ni_drop:.0f}% di FY{ci.worst_ni_year})")
-    if pe and pe > PE_RICH:
-        reasons.append(f"valuasi {'sangat ' if pe > PE_VERY_RICH else ''}mahal (P/E {basis} {pe:.0f}×)")
-    d = ci.dcf(price)
-    above_bull = bool(d and price and price > d.bull)
-    above_mod = bool(d and price and price > d.moderate)
+    pe = None
+    if ci is not None:
+        pe, basis = ci.pe(price)
+        if ci.peak_cycle:
+            reasons.append(f"laba kemungkinan di puncak siklus (margin operasi {ci.margin_now:.0f}% vs "
+                           f"median {ci.years} th {ci.margin_median:.0f}%, laba operasi pernah turun "
+                           f"{ci.worst_ni_drop:.0f}% di FY{ci.worst_ni_year})")
+        if pe and pe > PE_RICH:
+            reasons.append(f"valuasi {'sangat ' if pe > PE_VERY_RICH else ''}mahal (P/E {basis} {pe:.0f}×)")
+    use_dcf = val is not None and price and not val.speculative
+    above_bull = bool(use_dcf and price > val.bull)
+    above_mod = bool(use_dcf and price > val.moderate)
     if above_bull:
-        reasons.append(f"harga di atas DCF skenario bull (${d.bull:,.0f})")
+        reasons.append(f"harga di atas DCF skenario bull (${val.bull:,.0f})")
     elif above_mod:
-        reasons.append(f"harga di atas DCF skenario moderat (${d.moderate:,.0f})")
+        reasons.append(f"harga di atas DCF skenario moderat (${val.moderate:,.0f})")
     if not reasons:
         return None, []
-    severe = ((pe is not None and pe > PE_VERY_RICH) or (ci.peak_cycle and pe is not None and pe > PE_RICH)
-              or above_bull)
+    severe = ((pe is not None and pe > PE_VERY_RICH)
+              or (ci is not None and ci.peak_cycle and pe is not None and pe > PE_RICH) or above_bull)
     return (DCA_NORMAL if severe else DCA_BUY), reasons
 
 
-def _apply_cycle_cap(sig: str, msg: str, ci: CycleInfo | None, price: float | None) -> tuple[str, str]:
-    cap, reasons = cycle_risks(ci, price)
+def _apply_cycle_cap(sig: str, msg: str, ci: CycleInfo | None, price: float | None,
+                     val: valuation.Valuation | None = None) -> tuple[str, str]:
+    cap, reasons = cycle_risks(ci, price, val)
     if cap is None or DCA_RANK[sig] >= DCA_RANK[cap]:
         return sig, msg
     return cap, (f"{msg} Diturunkan dari {sig}: " + "; ".join(reasons)

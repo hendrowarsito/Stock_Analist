@@ -15,11 +15,13 @@ import importlib
 
 import eps as eps_mod
 import health
+import valuation
 import portfolio
 
 # Streamlit reruns app.py on every interaction but keeps imported local modules in
 # memory, so after a redeploy an old health.py/portfolio.py could still be loaded
 # (→ AttributeError on new names). Reloading them is cheap and keeps them in sync.
+valuation = importlib.reload(valuation)
 health = importlib.reload(health)
 eps_mod = importlib.reload(eps_mod)
 portfolio = importlib.reload(portfolio)
@@ -312,32 +314,38 @@ def dca_card_html(rep: health.HealthReport, px: health.PriceSignal, sig: str, wh
 
 
 def _cycle_html(rep: health.HealthReport, px: health.PriceSignal) -> str:
-    """Small 'Siklus & valuasi' line for DCA cards."""
-    if rep.cycle is None:
-        return ""
-    cap, _ = health.cycle_risks(rep.cycle, px.price)
-    pe, basis = rep.cycle.pe(px.price)
+    """Small 'Siklus & valuasi' chip + DCF tiles for DCA cards."""
+    cap, _ = health.cycle_risks(rep.cycle, px.price, rep.val)
     bits = []
-    if pe:
-        bits.append(f"P/E {basis} {pe:.0f}×")
-    if rep.cycle.peak_cycle:
-        bits.append("dekat puncak siklus")
-    d = rep.cycle.dcf(px.price)
+    if rep.cycle is not None:
+        pe, basis = rep.cycle.pe(px.price)
+        if pe:
+            bits.append(f"P/E {basis} {pe:.0f}×")
+        if rep.cycle.peak_cycle:
+            bits.append("dekat puncak siklus")
+    v = rep.val
     dcf_html = ""
-    if d:
-        kind_d = ("ok" if px.price and px.price <= d.moderate else
-                  "warn" if px.price and px.price <= d.bull else "red")
+    if v:
+        kind_d = ("ok" if px.price and px.price <= v.moderate else
+                  "warn" if px.price and px.price <= v.bull else "red")
+        if v.speculative:
+            kind_d = "na"
         cells = "".join(
             f'<div class="hm-stat"><div class="hm-stat-l">{lbl}</div>'
-            f'<div class="hm-stat-v" style="font-size:14px">${v:,.0f}</div></div>'
-            for lbl, v in (("DCF Bear", d.bear), ("DCF Moderat", d.moderate), ("DCF Bull", d.bull)))
-        ig = (f" · harga mengasumsikan growth {d.implied_g:.0f}%/th" if d.implied_g is not None else "")
+            f'<div class="hm-stat-v" style="font-size:14px">${val:,.0f}</div></div>'
+            for lbl, val in (("DCF Bear", v.bear), ("DCF Moderat", v.moderate), ("DCF Bull", v.bull)))
+        ig = v.implied_growth(px.price)
+        m = v.scenarios["base"].m_target
+        txt = v.position(px.price)
+        if px.price:
+            txt += f" · harga mengasumsikan revenue {valuation.fmt_growth(ig)} (5 th) & margin {m:.0f}%"
+        if v.speculative:
+            txt = "Spekulatif — nilai sangat bergantung asumsi margin masa depan. " + txt
         bg, bd, tx = _tone(kind_d)
         dcf_html = (f'<div class="hm-stats" style="margin-top:8px">{cells}</div>'
                     f'<div style="margin-top:6px;padding:6px 10px;border-radius:10px;font-size:12.5px;'
                     f'font-weight:600;line-height:1.4;white-space:normal;overflow-wrap:anywhere;'
-                    f'background:{bg};border:1px solid {bd};color:{tx}">'
-                    f'{_esc(d.position(px.price) + ig)}</div>')
+                    f'background:{bg};border:1px solid {bd};color:{tx}">{_esc(txt)}</div>')
     if not bits and not dcf_html:
         return ""
     kind = "warn" if cap else "na"
@@ -348,7 +356,7 @@ def _cycle_html(rep: health.HealthReport, px: health.PriceSignal) -> str:
 def render_cycle_detail(rep: health.HealthReport, price: float | None):
     if rep.cycle is None:
         return
-    cap, reasons = health.cycle_risks(rep.cycle, price)
+    cap, reasons = health.cycle_risks(rep.cycle, price, rep.val)
     lines = rep.cycle.lines(price)
     if not lines:
         return
@@ -358,53 +366,50 @@ def render_cycle_detail(rep: health.HealthReport, price: float | None):
 
 
 def render_dcf_section(rep: health.HealthReport, price: float | None, key: str):
-    """Single-ticker page: 3-scenario DCF, price position, sensitivity and the inputs."""
+    """Single-ticker page: revenue-driven 3-scenario DCF, its reasons, price position, sensitivity."""
     st.markdown("### 💰 Valuasi DCF — 3 skenario")
-    ci = rep.cycle
-    if ci is None:
-        why = ("perusahaan fase growth/belum profitable — nilainya ada di growth masa depan, "
-               "bukan laba sekarang; nilai dari kecukupan growth & tren burn di atas."
-               if rep.stage in ("growth", "stalled") else "data laporan tahunan tidak cukup.")
-        st.info(f"DCF tidak dihitung: {why}")
+    v = rep.val
+    if v is None:
+        st.info("DCF tidak dihitung: revenue TTM, laba operasi atau jumlah saham tidak tersedia.")
         return
-    d = ci.dcf(price)
-    if d is None:
-        st.info("DCF tidak dihitung: owner earnings (laba bersih + amortisasi − kompensasi saham) "
-                "masih ≤ 0 — laba belum cukup menutup biaya SBC, jadi belum ada laba pemilik untuk didiskonto.")
-        return
-
-    kind = ("ok" if price and price <= d.moderate else "warn" if price and price <= d.bull else "red")
+    S = v.scenarios
+    ig = v.implied_growth(price)
+    kind = ("ok" if price and price <= v.moderate else "warn" if price and price <= v.bull else "red")
     ui_tiles([
         ("Harga", f"${price:,.2f}" if price else "–", "info"),
-        ("DCF Bear", f"${d.bear:,.0f}", "na"),
-        ("DCF Moderat", f"${d.moderate:,.0f}", "na"),
-        ("DCF Bull", f"${d.bull:,.0f}", "na"),
-        ("Harga mengasumsikan", f"{d.implied_g:.0f}%/th" if d.implied_g is not None else "–", kind),
+        ("DCF Bear", f"${v.bear:,.0f}", "na"),
+        ("DCF Moderat", f"${v.moderate:,.0f}", "na"),
+        ("DCF Bull", f"${v.bull:,.0f}", "na"),
+        ("Harga mengasumsikan", valuation.fmt_growth(ig), kind),
     ])
+    if v.speculative:
+        ui_banner("warn", "Spekulatif",
+                  "Revenue masih kecil atau rugi operasi besar — nilai di bawah hampir seluruhnya bergantung "
+                  "pada asumsi margin masa depan. Pakai sebagai gambaran kasar, bukan nilai wajar.")
     if price:
-        up = (d.moderate / price - 1) * 100
-        ui_banner(kind, f"Harga {d.position(price)}",
-                  f"Potensi ke skenario moderat {up:+.0f}%. Harga saat ini setara laba pemilik tumbuh "
-                  + (f"{d.implied_g:.0f}% per tahun selama 10 tahun." if d.implied_g is not None
-                     else "di luar rentang yang bisa dihitung."))
+        up = (v.moderate / price - 1) * 100
+        ui_banner(kind, f"Harga {v.position(price)}",
+                  f"Potensi ke skenario moderat {up:+.0f}%. "
+                  + f"Harga ${price:,.2f} setara revenue {valuation.fmt_growth(ig)} selama 5 tahun (lalu melambat ke "
+                    f"{valuation.TG:.0%}) dengan margin operasi {S['base'].m_target:.0f}% — apakah itu masuk akal?")
 
     # dot plot: one $ axis, scenarios on a neutral track, price as its own mark
     c_scn = "#338ced" if _dark else "#257de0"
     track = "#475569" if _dark else "#cbd5e1"
-    pts = [("Bear", d.bear), ("Moderat", d.moderate), ("Bull", d.bull)]
-    xs = [v for _, v in pts] + ([price] if price else [])
+    pts = [("Bear", v.bear), ("Moderat", v.moderate), ("Bull", v.bull)]
+    xs = [val for _, val in pts] + ([price] if price else [])
     lo, hi = min(xs), max(xs)
-    pad = (hi - lo) * 0.12 or hi * 0.1
+    pad = (hi - lo) * 0.12 or hi * 0.1 or 1
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=[d.bear, d.bull], y=[0, 0], mode="lines",
+    fig.add_trace(go.Scatter(x=[v.bear, v.bull], y=[0, 0], mode="lines",
                              line=dict(color=track, width=6), hoverinfo="skip", showlegend=False))
     fig.add_trace(go.Scatter(
-        x=[v for _, v in pts], y=[0] * 3, mode="markers+text",
+        x=[val for _, val in pts], y=[0] * 3, mode="markers+text",
         marker=dict(size=14, color=c_scn, line=dict(color=_CARD, width=2)),
-        text=[f"{n}<br>${v:,.0f}" for n, v in pts], textposition="bottom center",
+        text=[f"{n}<br>${val:,.0f}" for n, val in pts], textposition="bottom center",
         textfont=dict(color=_TEXT, size=12),
         hovertemplate="%{customdata}<extra></extra>",
-        customdata=[f"DCF {n}: ${v:,.0f}/saham" for n, v in pts], showlegend=False))
+        customdata=[f"DCF {n}: ${val:,.0f}/saham" for n, val in pts], showlegend=False))
     if price:
         fig.add_trace(go.Scatter(
             x=[price], y=[0], mode="markers+text",
@@ -420,44 +425,48 @@ def render_dcf_section(rep: health.HealthReport, price: float | None, key: str):
         yaxis=dict(visible=False, range=[-1, 1]))
     st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False}, key=f"dcf_{key}")
 
-    with st.expander("🧮 Sensitivitas: nilai per saham vs growth & tingkat diskonto"):
-        growths = [0, 5, 10, 15, 20, 25, 30]
-        rates = [0.08, 0.10, 0.12]
-        tbl = pd.DataFrame({f"Diskonto {int(r * 100)}%": [ci.value_at(g, r) for g in growths] for r in rates},
-                           index=[f"{g}% → {g / 2:g}%" for g in growths])
-        tbl.index.name = "Growth 5 th → 5 th berikut"
+    st.markdown("**🧭 Asumsi tiap skenario & alasannya**")
+    rows = v.assumption_rows()
+    st.table(pd.DataFrame([r[:4] for r in rows], columns=["Penggerak", "Bear", "Moderat", "Bull"])
+             .set_index("Penggerak"))
+    st.markdown("**Kenapa angka-angka ini:**\n" + "\n".join(f"- **{r[0]}** — {r[4]}" for r in rows))
+    st.caption("SBC dihitung sebagai biaya nyata (sudah termasuk di laba operasi GAAP); amortisasi aset hasil "
+               f"akuisisi ditambahkan kembali (non-tunai). Pajak {valuation.TAX:.0%}. Nilai ekuitas = PV arus kas "
+               "bebas 10 th + nilai terminal + kas bersih, dibagi jumlah saham. Nilai di bawah nol ditampilkan $0.")
 
-        def hl(v):
-            if price and pd.notna(v) and v >= price:
+    with st.expander("🧮 Sensitivitas: growth revenue × margin operasi"):
+        m0 = S["base"].m_target
+        margins = sorted({max(-20.0, round(m0 + d)) for d in (-10, -5, 0, 5, 10)})
+        growths = [0, 5, 10, 15, 20, 30, 40]
+        tbl = pd.DataFrame({f"Margin {m:.0f}%": [v.value_at(g, m) for g in growths] for m in margins},
+                           index=[f"{g}%/th" for g in growths])
+        tbl.index.name = "Revenue 5 th (lalu melambat)"
+
+        def hl(x):
+            if price and pd.notna(x) and x >= price:
                 bg, bd, tx = _tone("ok")
                 return f"background:{bg};color:{tx};font-weight:700"
             return ""
-        st.dataframe(tbl.style.format(lambda v: f"${v:,.0f}" if pd.notna(v) else "–").map(hl),
+        st.dataframe(tbl.style.format(lambda x: f"${x:,.0f}" if pd.notna(x) else "–").map(hl),
                      use_container_width=True)
-        st.caption("Sel hijau = nilai ≥ harga sekarang (harga terjangkau dengan asumsi itu). "
-                   f"Terminal growth {health.DCF_TG:.0%} untuk semua sel.")
+        st.caption(f"Sel hijau = nilai ≥ harga sekarang. Diskonto {v.r:.1%}, investasi "
+                   f"${1 / v.s2c:.2f} per $1 tambahan revenue, terminal {valuation.TG:.0%}.")
 
-    with st.expander("📋 Asumsi & data yang dipakai"):
-        B = lambda v: (("−" if v < 0 else "") + f"${abs(v) / 1e9:,.2f}B") if v is not None else "–"
-        ni = ci.ni_gaap_ttm
-        am = (ci.amort_ttm or 0) * (1 - health.TAX_RATE)
-        rows = [("Laba bersih TTM (GAAP)", B(ni)),
-                (f"(+) Amortisasi aset akuisisi, setelah pajak {health.TAX_RATE:.0%}", B(am)),
-                ("(−) Kompensasi saham (SBC)", B(-(ci.sbc_ttm or 0))),
-                ("(=) Owner earnings TTM", B(ci.owner_earnings)),
-                ("Kas bersih (kas − utang)", B(ci.net_cash)),
-                ("Jumlah saham", f"{ci.shares / 1e9:,.3f}B" if ci.shares else "–"),
-                ("Estimasi revenue analis tahun depan", f"{ci.g_analyst:+.1f}%" if ci.g_analyst is not None else "–"),
-                ("CAGR revenue 5 tahun", f"{ci.g_hist:+.1f}%" if ci.g_hist is not None else "–"),
-                ("Growth skenario moderat / bull", f"{d.g_moderate:.0f}% / {d.g_bull:.0f}% ({d.basis})"),
-                ("Margin bersih normal (median 10 th, disesuaikan)",
-                 f"{ci.norm_net_margin:.1f}%" if ci.norm_net_margin is not None else "–")]
-        st.table(pd.DataFrame(rows, columns=["Komponen", "Nilai"]).set_index("Komponen"))
-        st.caption(f"Diskonto {health.DCF_R:.0%}, terminal growth {health.DCF_TG:.0%}. "
-                   "Bear: laba kembali ke margin normal 10 th lalu tumbuh 3%/th. "
-                   "Moderat: ½ growth acuan (maks 15%) 5 th, lalu separuhnya 5 th. "
-                   "Bull: growth acuan penuh (maks 30%) 5 th, lalu separuhnya. "
-                   f"Sumber: {ci.source} + Yahoo Finance. Simulasi, bukan nilai pasti.")
+    with st.expander("📋 Data yang dipakai"):
+        B = lambda x: (("−" if x < 0 else "") + f"${abs(x) / 1e9:,.2f}B") if x is not None else "–"
+        data = [("Revenue TTM", B(v.rev0)),
+                ("Margin operasi TTM (+ amortisasi akuisisi)", f"{v.margin0:.1f}%"),
+                (f"Median / terbaik margin operasi {v.hist_years} th",
+                 f"{v.hist_median:.1f}% / {v.hist_best:.1f}%" if v.hist_median is not None else "–"),
+                ("CAGR revenue 5 th", f"{v.g_hist:+.1f}%" if v.g_hist is not None else "–"),
+                ("Sektor / acuan margin sektor", f"{v.sector or '–'} / {v.sector_margin:.0f}%"),
+                ("Kas bersih (kas − utang)", B(v.net_cash)),
+                ("Jumlah saham", f"{v.shares / 1e9:,.3f}B"),
+                ("Beta (mentah → disesuaikan)",
+                 f"{v.beta_raw:.2f} → {v.beta_adj:.2f}" if v.beta_raw else "– → 1.00")]
+        st.table(pd.DataFrame(data, columns=["Komponen", "Nilai"]).set_index("Komponen"))
+        st.caption("Sumber: SEC 10-K (histori margin) + Yahoo Finance (TTM, estimasi analis, beta, "
+                   "arus kas). Simulasi, bukan nilai pasti — ubah asumsi di tabel sensitivitas.")
 
 
 def render_health_detail(rep: health.HealthReport):
@@ -863,8 +872,9 @@ if page == "WMA Scanner":
         dcf_mode = st.selectbox(
             "⑥ Valuasi DCF",
             options=["Semua (no filter)", "Harga ≤ DCF Moderat", "Harga ≤ DCF Bull"],
-            help="Simulasi DCF owner earnings (laba bersih + amortisasi aset akuisisi − SBC, diskonto 10%, terminal 3%). "
-                 "Saham tanpa DCF (rugi / fase growth / SBC > laba) tidak lolos filter ini."
+            help="DCF berbasis revenue: estimasi analis (terendah/rata-rata/tertinggi) × margin operasi dari "
+                 "histori 10 th atau acuan sektor, dikurangi investasi untuk tumbuh, diskonto sesuai beta. "
+                 "Saham spekulatif (revenue kecil/rugi besar) tidak lolos filter ini."
         )
     with fc5:
         st.caption("🩺 Setiap saham juga dicek kesehatan fundamentalnya (revenue, margin, FCF/burn, "
@@ -1170,7 +1180,8 @@ if page == "WMA Scanner":
                 h_rep = health.HealthReport(t)
             px_sig = health.price_signal(daily["Close"])
             dca_sig, dca_why = health.dca_signal(h_rep, px_sig)
-            dcf = h_rep.cycle.dcf(px_sig.price) if h_rep.cycle else None
+            dcf = h_rep.val if h_rep.val and not h_rep.val.speculative else None
+            ig = dcf.implied_growth(px_sig.price) if dcf else None
 
             all_results.append({
                 "Ticker":             t,
@@ -1186,8 +1197,7 @@ if page == "WMA Scanner":
                 "DCF Bear":           dcf.bear if dcf else None,
                 "DCF Moderat":        dcf.moderate if dcf else None,
                 "DCF Bull":           dcf.bull if dcf else None,
-                "Implied Growth":     (f"{dcf.implied_g:.0f}%/th" if dcf and dcf.implied_g is not None
-                                       else "–"),
+                "Implied Growth":     (f"rev {valuation.fmt_growth(ig)}" if dcf and px_sig.price else "–"),
                 "Price":              price,
                 "Daily WMA200":       d_wma,
                 "Weekly WMA200":      w_wma,
@@ -1571,11 +1581,11 @@ if page == "WMA Scanner":
 <b>Health</b> = cek kesehatan fundamental 🟢 Sehat · 🟡 Waspada · 🔴 Rusak (value trap?) &nbsp;·&nbsp;
 <b>Sinyal DCA</b> = gabungan health + penurunan harga &nbsp;·&nbsp;
 <b>Fase</b> = 🚀 Growth (dinilai dari kecukupan growth & tren burn) / 🏛️ Mapan &nbsp;·&nbsp;
-<b>DCF Bear / Moderat / Bull</b> = nilai wajar per saham dari owner earnings (laba bersih + amortisasi aset akuisisi − SBC, diskonto 10%, terminal 3%);
+<b>DCF Bear / Moderat / Bull</b> = nilai wajar per saham dari DCF berbasis revenue (estimasi analis terendah/rata-rata/tertinggi × margin dari histori 10 th atau sektor, diskonto sesuai beta);
 bear = laba kembali ke margin normal 10 th, moderat = ½ growth acuan (maks 15%), bull = growth acuan (maks 30%) &nbsp;·&nbsp;
 <b>Posisi DCF</b> = 🟢 &lt; Bear / 🟢 Wajar (≤ moderat) / 🟡 &gt; Moderat / 🔴 &gt; Bull &nbsp;·&nbsp;
 <b>Upside DCF Moderat</b> = potensi naik/turun ke nilai skenario moderat &nbsp;·&nbsp;
-<b>Implied Growth</b> = growth laba 10 th yang sudah tercermin di harga (reverse DCF) &nbsp;·&nbsp;
+<b>Implied Growth</b> = growth revenue 5 th (lalu melambat) yang sudah tercermin di harga pada margin moderat (reverse DCF) &nbsp;·&nbsp;
 <b>Cash/Debt</b> = rasio kas terhadap total utang
 <span style="color:#16a34a;font-weight:700">≥ 2× 🟢</span> &nbsp;
 <span style="color:#d97706;font-weight:700">≥ 1× 🟡</span> &nbsp;
@@ -1680,11 +1690,13 @@ if not ticker:
                     f"- *Puncak siklus*: margin operasi ≥ median 10 th + {health.PEAK_PP} pp & ≥ {health.PEAK_RATIO}× median, "
                     f"dan laba operasi pernah turun ≥ {-health.CYCLICAL_DROP}% dalam setahun\n"
                     f"- *Mahal*: P/E laba normal > {health.PE_RICH}× (sangat mahal > {health.PE_VERY_RICH}×)\n"
-                    "- *Simulasi DCF* owner earnings (laba bersih + amortisasi aset akuisisi setelah pajak − kompensasi saham), diskonto 10%, terminal 3%. Amortisasi juga ditambahkan kembali ke margin & laba normal: "
-                    "**bear** = laba kembali ke margin median 10 th lalu tumbuh 3%; **moderat** = ½ growth acuan "
-                    "(maks 15%) 5 th lalu separuhnya 5 th; **bull** = growth acuan penuh (maks 30%) 5 th lalu separuhnya. "
-                    "Growth acuan = yang lebih kecil dari estimasi revenue analis tahun depan dan CAGR revenue 5 th. "
-                    "*Implied growth* = growth 10 th yang sudah tercermin di harga saat ini\n"
+                    "- *Simulasi DCF berbasis revenue* (semua saham, juga fase growth): **revenue** 2 th ke depan dari "
+                    "estimasi analis — bear = terendah, moderat = rata-rata, bull = tertinggi — lalu melambat ke 3% di th 10; "
+                    "**margin operasi** bergerak dari TTM ke target: bear = median 10 th, moderat = TTM (atau setengah jalan "
+                    "ke median bila di puncak siklus), bull = terbaik dari TTM/histori/sektor; perusahaan rugi memakai acuan "
+                    "margin sektor; **investasi** untuk tumbuh dari histori capex & modal kerja; **diskonto** = bunga Treasury "
+                    "10 th + beta × 5%. SBC dihitung sebagai biaya. *Implied growth* = growth revenue 5 th yang sudah "
+                    "tercermin di harga pada margin moderat. Saham spekulatif tidak dipakai untuk membatasi sinyal\n"
                     "- Salah satu (atau harga > DCF moderat) → sinyal maksimal 🟢 Zona DCA; sangat mahal, "
                     "puncak siklus + mahal, atau harga > DCF bull → ⚪ DCA rutin\n"
                     "- Tidak pernah membuat status fundamental jadi 🔴 — bisnis bagus bisa saja sedang mahal. "
@@ -2482,9 +2494,10 @@ Analyze the stock data. Cover:
 - Intrinsic value estimate vs current price
 - The FUNDAMENTAL HEALTH checks in the data: for each 🔴/🟡 flag, judge whether it is
   temporary (one-off, cyclical, investment phase) or structural (moat erosion, secular decline)
-- The "Siklus & valuasi" line (normalized earnings, bear/moderate/bull owner-earnings DCF and
-  the growth implied by today's price): say whether that implied growth is realistic for this
-  business and how much margin of safety the price offers
+- The "Siklus & valuasi" line (normalized earnings) and the "DCF (revenue-driven)" line
+  (bear/moderate/bull from analyst revenue ranges and historical margins, plus the revenue growth
+  and margin implied by today's price): say whether those implied assumptions are realistic for
+  this business and how much margin of safety the price offers
 The investor holds for 10+ years, so weigh durability of the business over near-term noise.
 Be data-driven. End with BULLISH / BEARISH / NEUTRAL verdict.""",
         user=f"Fundamental analysis for {ticker}:\n{ctx}", max_tokens=max_tok)

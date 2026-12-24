@@ -52,14 +52,22 @@ Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
   dan laba operasi pernah anjlok ≥ 40% (bisnis bersiklus), atau P/E laba normal > 35×, sinyal DCA
   dibatasi maksimal 🟢 Zona DCA (⚪ DCA rutin jika > 50× atau puncak siklus + mahal). Cek ini tidak
   mengubah status fundamental, dan tidak dipakai untuk fase growth.
-- **Simulasi DCF 3 skenario** di setiap kartu DCA (owner earnings = laba bersih + amortisasi aset akuisisi setelah pajak − SBC, diskonto 10%,
-  terminal 3%): bear (laba kembali ke margin normal, tumbuh 3%), moderat (½ growth acuan, maks 15%),
-  bull (growth acuan, maks 30%); growth acuan = min(estimasi revenue analis, CAGR 5 th). Ditampilkan
-  juga *implied growth* (growth yang sudah tercermin di harga). Harga > DCF moderat → maksimal Zona DCA;
-  harga > DCF bull → maksimal DCA rutin.
-- **Halaman analisis satu saham** juga punya bagian *💰 Valuasi DCF*: kotak nilai bear/moderat/bull
-  dan implied growth, grafik posisi harga terhadap ketiga skenario, tabel sensitivitas (growth ×
-  diskonto 8/10/12%), dan rincian owner earnings. Hasil DCF ikut menjadi konteks agen AI.
+- **DCF berbasis revenue, 3 skenario** (`valuation.py`) untuk semua saham — termasuk fase growth dan
+  perusahaan yang SBC-nya > laba. Setiap asumsi punya sumber & alasan yang ditampilkan:
+  - *Revenue*: estimasi analis tahun fiskal ini & depan (bear = terendah, moderat = rata-rata,
+    bull = tertinggi), lalu melambat lurus ke 3% di tahun 10 (tanpa estimasi: CAGR 5 th).
+  - *Margin operasi* (amortisasi akuisisi ditambahkan kembali, SBC tetap biaya): dari TTM menuju target —
+    bear = median 10 th, moderat = TTM (setengah jalan ke median bila di puncak siklus, pulih ke median
+    bila di bawahnya), bull = terbaik dari TTM/tahun terbaik/acuan sektor (+5 pp jika revenue tumbuh
+    > 20%/th). Perusahaan rugi memakai acuan margin sektor dan diberi label *spekulatif*.
+  - *Investasi untuk tumbuh*: histori capex − depresiasi + modal kerja per $ tambahan revenue.
+  - *Diskonto*: Treasury 10 th + beta (disesuaikan ke 1) × 5%, dibatasi 7,5–13%.
+  - *Reverse DCF*: growth revenue 5 th yang sudah tercermin di harga pada margin moderat.
+  Harga > DCF moderat → sinyal DCA maksimal Zona DCA; > DCF bull → maksimal DCA rutin
+  (tidak berlaku untuk saham spekulatif).
+- **Halaman analisis satu saham** punya bagian *💰 Valuasi DCF*: kotak nilai, grafik posisi harga,
+  tabel asumsi per skenario + daftar alasannya, tabel sensitivitas growth revenue × margin, dan data
+  yang dipakai. Hasil DCF ikut menjadi konteks agen AI.
 
 - **Harga vs EPS 5 tahun** (`eps.py`): satu grafik % kenaikan harga vs % kenaikan EPS
   disetahunkan dari titik awal yang sama (kuartal pertama dengan EPS positif), plus P/E awal vs
