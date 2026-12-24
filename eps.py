@@ -92,6 +92,50 @@ def load_sec_diluted_shares(ticker: str, splits: pd.Series | None = None) -> pd.
     return parse_sec_diluted_shares(company_facts(cik), splits)
 
 
+ANNUAL_TAGS = {
+    "rev": ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax"],
+    "opinc": ["OperatingIncomeLoss"],
+    "ni": ["NetIncomeLoss", "ProfitLoss"],
+}
+
+
+def parse_sec_annual(facts: dict) -> pd.DataFrame:
+    """Fiscal-year revenue / operating income / net income (USD) from 10-K filings,
+    latest restatement wins; index = fiscal year end, oldest first."""
+    gaap = (facts or {}).get("facts", {}).get("us-gaap", {})
+    cols = {}
+    for key, tags in ANNUAL_TAGS.items():
+        out = pd.Series(dtype=float)
+        for tag in tags:
+            rows = gaap.get(tag, {}).get("units", {}).get("USD")
+            if not rows:
+                continue
+            df = pd.DataFrame(rows)
+            if not {"start", "end", "val", "filed", "form"}.issubset(df.columns):
+                continue
+            df = df[df["form"].astype(str).str.startswith("10-K")].copy()
+            for c in ("start", "end", "filed"):
+                df[c] = pd.to_datetime(df[c], errors="coerce")
+            df = df.dropna(subset=["start", "end", "filed", "val"])
+            days = (df["end"] - df["start"]).dt.days
+            df = df[(days >= 340) & (days <= 390)]
+            df = df.sort_values("filed").drop_duplicates("end", keep="last")
+            ser = pd.Series(df["val"].astype(float).values, index=pd.DatetimeIndex(df["end"]))
+            out = out.combine_first(ser) if len(out) else ser
+        cols[key] = out
+    res = pd.DataFrame(cols).sort_index()
+    # fiscal years only roughly 1 year apart (drop odd transition periods)
+    return res[~res.index.duplicated(keep="last")]
+
+
+def load_sec_annual(ticker: str) -> pd.DataFrame:
+    cik = cik_for(ticker)
+    if not cik:
+        return pd.DataFrame()
+    return parse_sec_annual(company_facts(cik))
+
+
 def cik_for(ticker: str) -> int | None:
     if "." in ticker and not ticker.upper().endswith((".A", ".B")):
         return None                                   # non-US listing (e.g. .JK)

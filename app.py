@@ -305,9 +305,39 @@ def dca_card_html(rep: health.HealthReport, px: health.PriceSignal, sig: str, wh
         f'<div class="hm-stat"><div class="hm-stat-l">vs MA200</div><div class="hm-stat-v">{_pct_html(px.vs_ma200)}</div></div>'
         f'</div>'
         f'<div class="hm-why">{_esc(why)}</div>'
+        f'{_cycle_html(rep, px)}'
         f'{"<div style=margin-top:8px>" + issues + "</div>" if issues else ""}'
         f'</div>'
     )
+
+
+def _cycle_html(rep: health.HealthReport, px: health.PriceSignal) -> str:
+    """Small 'Siklus & valuasi' line for DCA cards."""
+    if rep.cycle is None:
+        return ""
+    cap, _ = health.cycle_risks(rep.cycle, px.price)
+    pe, basis = rep.cycle.pe(px.price)
+    bits = []
+    if pe:
+        bits.append(f"P/E {basis} {pe:.0f}×")
+    if rep.cycle.peak_cycle:
+        bits.append("dekat puncak siklus")
+    if not bits:
+        return ""
+    kind = "warn" if cap else "na"
+    return f'<div style="margin-top:8px">{_chip("⚖️ " + " · ".join(bits), kind)}</div>'
+
+
+def render_cycle_detail(rep: health.HealthReport, price: float | None):
+    if rep.cycle is None:
+        return
+    cap, reasons = health.cycle_risks(rep.cycle, price)
+    lines = rep.cycle.lines(price)
+    if not lines:
+        return
+    head = ("⚠️ Membatasi sinyal DCA maksimal " + cap) if cap else "✅ Tidak membatasi sinyal DCA"
+    st.markdown(f"**⚖️ Siklus & valuasi** ({rep.cycle.source}, {rep.cycle.years} tahun) — {head}")
+    st.markdown("\n".join(f"- {l}" for l in lines))
 
 
 def render_health_detail(rep: health.HealthReport):
@@ -1487,13 +1517,22 @@ if not ticker:
                     "- **🟢 Zona DCA** — sehat & turun ≥ 15%, di bawah MA200, atau −10% sebulan\n"
                     "- **🟡 DCA hati-hati** — ada tanda waspada, DCA porsi normal saja\n"
                     "- **⚪ DCA rutin** — sehat, harga dekat high\n"
-                    "- **⛔ Stop DCA** — fundamental rusak, hentikan sampai tesis dicek ulang")
+                    "- **⛔ Stop DCA** — fundamental rusak, hentikan sampai tesis dicek ulang\n\n"
+                    "**⚖️ Cek siklus & valuasi** (ala Buffett: nilai dari *laba normal*, bukan laba puncak). "
+                    "Laba normal = revenue TTM × median margin bersih 10 tahun (laporan 10-K SEC).\n"
+                    f"- *Puncak siklus*: margin operasi ≥ median 10 th + {health.PEAK_PP} pp & ≥ {health.PEAK_RATIO}× median, "
+                    f"dan laba operasi pernah turun ≥ {-health.CYCLICAL_DROP}% dalam setahun\n"
+                    f"- *Mahal*: P/E laba normal > {health.PE_RICH}× (sangat mahal > {health.PE_VERY_RICH}×)\n"
+                    "- Salah satu → sinyal maksimal 🟢 Zona DCA; sangat mahal, atau puncak siklus + mahal → ⚪ DCA rutin\n"
+                    "- Tidak pernah membuat status fundamental jadi 🔴 — bisnis bagus bisa saja sedang mahal. "
+                    "Fase growth tidak dinilai dengan P/E.")
 
     st.markdown("#### 🔎 Detail cek fundamental per saham")
     for r in sorted(health_reports.values(), key=lambda r: _order[r.overall]):
         with st.expander(f"{r.label.split(' ')[0]} {r.ticker} · {r.stage_label}"):
             st.caption(f"**{r.stage_label}:** {r.stage_reason}")
             render_health_detail(r)
+            render_cycle_detail(r, get_price_signal(r.ticker).price)
 
     st.markdown("### 📈 Harga vs EPS — 5 tahun")
     _eps_t = st.selectbox("Pilih saham", list(HOLDINGS.keys()), key="eps_ticker_pf")
@@ -2228,6 +2267,7 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
     elif health_rep.overall == "warn":
         ui_banner("warn", "⚠️ Tanda awal pelemahan fundamental", "Pantau earnings berikutnya.")
     render_health_detail(health_rep)
+    render_cycle_detail(health_rep, get_price_signal(ticker).price)
 
     st.markdown("### 📈 Harga vs EPS — 5 tahun")
     render_price_vs_eps(ticker, key="single", allow_toggle=False)

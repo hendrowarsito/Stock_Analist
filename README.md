@@ -45,6 +45,11 @@ Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
 - **Sinyal DCA**: menggabungkan kesehatan fundamental dengan penurunan harga
   (drawdown dari high 52 minggu, posisi vs MA200, return 1 bulan).
   🟢🟢 DCA Agresif · 🟢 Zona DCA · 🟡 DCA hati-hati · ⚪ DCA rutin · ⛔ Stop DCA.
+- **Cek siklus & valuasi** (ala Buffett, *laba normal*): dari laporan 10-K SEC hingga 10 tahun,
+  laba normal = revenue TTM × median margin bersih. Jika margin operasi jauh di atas median 10 tahun
+  dan laba operasi pernah anjlok ≥ 40% (bisnis bersiklus), atau P/E laba normal > 35×, sinyal DCA
+  dibatasi maksimal 🟢 Zona DCA (⚪ DCA rutin jika > 50× atau puncak siklus + mahal). Cek ini tidak
+  mengubah status fundamental, dan tidak dipakai untuk fase growth.
 
 - **Harga vs EPS 5 tahun** (`eps.py`): satu grafik % kenaikan harga vs % kenaikan EPS
   disetahunkan dari titik awal yang sama (kuartal pertama dengan EPS positif), plus P/E awal vs

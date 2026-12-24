@@ -44,7 +44,7 @@ FLAT_BAND = 2             # |YoY| < 2% is treated as flat, not a decline
 
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
 # Bump whenever check logic/thresholds change: the app uses it as part of the cache key
-RULES_VERSION = "2026-12-24.5"
+RULES_VERSION = "2026-12-24.6"
 
 HEAVY_WARN = 3            # ≥ this many 🟡 (and no 🔴) → "Waspada berat"
 
@@ -69,12 +69,117 @@ class Check:
         return STATUS_ICON[self.status]
 
 
+# ── Cycle & valuation (Buffett-style "normalized earnings") ───────────────────
+CYCLE_YEARS = 10           # look-back for "normal" margins
+PEAK_PP = 10               # op. margin ≥ median + 10 pp …
+PEAK_RATIO = 1.3           # … and ≥ 1.3× median → likely near the top of the cycle
+CYCLICAL_DROP = -40        # net income fell ≥ 40% in one year at least once
+PE_RICH, PE_VERY_RICH = 35, 50   # P/E on normalized earnings
+
+
+@dataclass
+class CycleInfo:
+    years: int = 0
+    source: str = ""
+    margin_now: float | None = None        # TTM operating margin %
+    margin_median: float | None = None     # median annual operating margin % (≤ 10 FY)
+    worst_ni_drop: float | None = None     # worst one-year operating-profit change % (negative)
+    worst_ni_year: int | None = None
+    norm_net_margin: float | None = None   # median annual net margin %
+    net_margin_now: float | None = None
+    ttm_rev: float | None = None
+    shares: float | None = None
+
+    @property
+    def peak_margin(self) -> bool:
+        m, med = self.margin_now, self.margin_median
+        return (m is not None and med is not None and med > 0
+                and m - med >= PEAK_PP and m >= med * PEAK_RATIO)
+
+    @property
+    def cyclical(self) -> bool:
+        return self.worst_ni_drop is not None and self.worst_ni_drop <= CYCLICAL_DROP
+
+    @property
+    def peak_cycle(self) -> bool:
+        return self.peak_margin and self.cyclical
+
+    def eps(self, normalized: bool = True) -> float | None:
+        m = self.norm_net_margin if normalized else self.net_margin_now
+        if m is None or not self.ttm_rev or not self.shares or m <= 0:
+            return None
+        return self.ttm_rev * m / 100 / self.shares
+
+    def pe(self, price: float | None) -> tuple[float | None, str]:
+        """(P/E, basis): normalized if the history allows, else TTM."""
+        if not price:
+            return None, ""
+        e = self.eps(True)
+        if e:
+            return price / e, "laba normal"
+        e = self.eps(False)
+        return (price / e, "laba TTM") if e else (None, "")
+
+    def lines(self, price: float | None = None) -> list[str]:
+        out = []
+        if self.margin_now is not None and self.margin_median is not None:
+            out.append(f"Margin operasi {self.margin_now:.0f}% (TTM) vs median {self.years} th "
+                       f"{self.margin_median:.0f}%" + (" → kemungkinan dekat puncak siklus" if self.peak_margin else ""))
+        if self.worst_ni_drop is not None:
+            out.append(f"Penurunan laba operasi terburuk: {self.worst_ni_drop:.0f}% (FY{self.worst_ni_year})"
+                       + (" → bisnis bersiklus" if self.cyclical else ""))
+        pe, basis = self.pe(price)
+        if pe:
+            e_now = self.eps(False)
+            ttm = f", P/E TTM {price / e_now:.0f}×" if e_now and basis == "laba normal" else ""
+            tag = (" → sangat mahal" if pe > PE_VERY_RICH else " → mahal" if pe > PE_RICH else "")
+            out.append(f"P/E {basis} {pe:.0f}×{ttm}{tag}")
+        return out
+
+
+def assess_cycle(annual: pd.DataFrame | None, ttm_rev, ttm_opinc, ttm_ni, shares,
+                 source: str = "SEC 10-K") -> CycleInfo | None:
+    """Pure: annual revenue/opinc/ni history + TTM figures → CycleInfo."""
+    if annual is None or not isinstance(annual, pd.DataFrame) or annual.empty or "rev" not in annual:
+        return None
+    a = annual.dropna(subset=["rev"])
+    a = a[a["rev"] > 0].tail(CYCLE_YEARS)
+    if len(a) < 4:
+        return None
+    ci = CycleInfo(years=len(a), source=source, ttm_rev=ttm_rev, shares=shares)
+    if "opinc" in a:
+        om = (a["opinc"] / a["rev"] * 100).dropna()
+        if len(om) >= 4:
+            ci.margin_median = float(om.median())
+    if "ni" in a:
+        nm = (a["ni"] / a["rev"] * 100).dropna()
+        if len(nm) >= 4:
+            ci.norm_net_margin = float(nm.median())
+    # cyclicality on operating income (net income is noisy: one-off tax items)
+    prof = a["opinc"].dropna() if "opinc" in a and a["opinc"].notna().sum() >= 4 else \
+        (a["ni"].dropna() if "ni" in a else pd.Series(dtype=float))
+    drops = []
+    for i in range(1, len(prof)):
+        prev, cur = float(prof.iloc[i - 1]), float(prof.iloc[i])
+        if prev > 0 and cur < prev:
+            drops.append(((cur / prev - 1) * 100, prof.index[i].year))
+    if drops:
+        ci.worst_ni_drop, ci.worst_ni_year = min(drops)
+    if ttm_rev and ttm_rev > 0:
+        if ttm_opinc is not None:
+            ci.margin_now = ttm_opinc / ttm_rev * 100
+        if ttm_ni is not None:
+            ci.net_margin_now = ttm_ni / ttm_rev * 100
+    return ci
+
+
 @dataclass
 class HealthReport:
     ticker: str
     checks: list[Check] = field(default_factory=list)
     stage: str = "mature"        # "growth" | "mature" | "stalled"
     stage_reason: str = ""
+    cycle: CycleInfo | None = None
 
     @property
     def stage_label(self) -> str:
@@ -122,6 +227,8 @@ class HealthReport:
         for c in self.checks:
             if c.status != "na":
                 lines.append(f"  {c.icon} {c.name}: {c.value} — {c.detail}")
+        if self.cycle:
+            lines.append("  Siklus & valuasi: " + "; ".join(self.cycle.lines()))
         return "\n".join(lines)
 
 
@@ -584,6 +691,11 @@ def fetch_raw(ticker: str, tk=None) -> dict:
         raw["dil_sec"] = eps.load_sec_diluted_shares(ticker, getattr(tk, "splits", None))
     except Exception:
         raw["dil_sec"] = None
+    try:
+        import eps
+        raw["sec_annual"] = eps.load_sec_annual(ticker)
+    except Exception:
+        raw["sec_annual"] = None
     return raw
 
 
@@ -655,7 +767,31 @@ def assess(ticker: str, raw: dict) -> HealthReport:
         check_receivables(_row(bs_q, AR_LABELS), rev_q),
         check_estimate_revisions(raw.get("eps_trend"), growth),
     ]
+    # P/E-based valuation only makes sense for profitable (mature) companies
+    rep.cycle = _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q) if stage == "mature" else None
     return rep
+
+
+def _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q) -> CycleInfo | None:
+    try:
+        annual, src = raw.get("sec_annual"), "SEC 10-K"
+        if annual is None or not isinstance(annual, pd.DataFrame) or len(annual.dropna(subset=["rev"])) < 4:
+            annual = pd.DataFrame({"rev": rev_a, "opinc": _row(inc_a, OPINC_LABELS),
+                                   "ni": _row(inc_a, NI_LABELS)}) if rev_a is not None else None
+            src = "Yahoo (tahunan)"
+        opq, rq = _align(_row(inc_q, OPINC_LABELS), rev_q)
+        niq, rq2 = _align(ni_q, rev_q)
+        ttm_rev = _ttm(rq) or _ttm(rq2) or _ttm(rev_q)
+        dil = raw.get("dil_sec")
+        shares = float(dil.iloc[-1]) if dil is not None and len(dil) else None
+        if shares is None:
+            sq = _row(inc_q, DIL_SHARES_LABELS)
+            if sq is None:
+                sq = _row(inc_a, DIL_SHARES_LABELS)
+            shares = float(sq.iloc[-1]) if sq is not None and len(sq) else None
+        return assess_cycle(annual, ttm_rev, _ttm(opq), _ttm(niq), shares, src)
+    except Exception:
+        return None
 
 
 def run_health_check(ticker: str) -> HealthReport:
@@ -723,7 +859,35 @@ def dca_signal(rep: HealthReport, px: PriceSignal) -> tuple[str, str]:
         return DCA_NORMAL, "Ada tanda waspada; harga belum diskon."
     # overall == ok
     if dd <= -30 or (dd <= -20 and below_ma):
-        return DCA_STRONG, f"Fundamental sehat, harga diskon dalam ({why})."
-    if dd <= -15 or below_ma or m1 <= -10:
-        return DCA_BUY, f"Fundamental sehat, harga sedang turun ({why})."
-    return DCA_NORMAL, f"Fundamental sehat, harga dekat high ({dd:.0f}%)."
+        sig, msg = DCA_STRONG, f"Fundamental sehat, harga diskon dalam ({why})."
+    elif dd <= -15 or below_ma or m1 <= -10:
+        sig, msg = DCA_BUY, f"Fundamental sehat, harga sedang turun ({why})."
+    else:
+        return DCA_NORMAL, f"Fundamental sehat, harga dekat high ({dd:.0f}%)."
+    return _apply_cycle_cap(sig, msg, rep.cycle, px.price)
+
+
+def cycle_risks(ci: CycleInfo | None, price: float | None) -> tuple[str | None, list[str]]:
+    """(tier cap or None, reasons) from cycle & valuation — never flags the business as broken."""
+    if ci is None:
+        return None, []
+    pe, basis = ci.pe(price)
+    reasons = []
+    if ci.peak_cycle:
+        reasons.append(f"laba kemungkinan di puncak siklus (margin operasi {ci.margin_now:.0f}% vs "
+                       f"median {ci.years} th {ci.margin_median:.0f}%, laba operasi pernah turun "
+                       f"{ci.worst_ni_drop:.0f}% di FY{ci.worst_ni_year})")
+    if pe and pe > PE_RICH:
+        reasons.append(f"valuasi {'sangat ' if pe > PE_VERY_RICH else ''}mahal (P/E {basis} {pe:.0f}×)")
+    if not reasons:
+        return None, []
+    severe = (pe is not None and pe > PE_VERY_RICH) or (ci.peak_cycle and pe is not None and pe > PE_RICH)
+    return (DCA_NORMAL if severe else DCA_BUY), reasons
+
+
+def _apply_cycle_cap(sig: str, msg: str, ci: CycleInfo | None, price: float | None) -> tuple[str, str]:
+    cap, reasons = cycle_risks(ci, price)
+    if cap is None or DCA_RANK[sig] >= DCA_RANK[cap]:
+        return sig, msg
+    return cap, (f"{msg} Diturunkan dari {sig}: " + "; ".join(reasons)
+                 + " — porsi DCA normal, jangan dipercepat.")

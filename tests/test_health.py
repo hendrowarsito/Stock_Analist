@@ -266,3 +266,60 @@ def test_partial_new_quarter_does_not_shift_margins():
     after = by_name(health.assess("X", raw))
     for name in ("Gross Margin", "Operating Margin"):
         assert after[name].value == base[name].value, (name, after[name].value, base[name].value)
+
+
+def _cycle_annual(op_margins, net_margins, revs=None):
+    n = len(op_margins)
+    revs = revs or [100.0 * (1.1 ** i) for i in range(n)]
+    idx = pd.date_range("2016-01-31", periods=n, freq="YE")
+    return pd.DataFrame({"rev": revs,
+                         "opinc": [r * m / 100 for r, m in zip(revs, op_margins)],
+                         "ni": [r * m / 100 for r, m in zip(revs, net_margins)]}, index=idx)
+
+
+def test_cycle_peak_caps_aggressive_dca_but_keeps_health_green():
+    # NVDA-like: margins 15–37% for years, one -58% profit year, now 65%
+    om = [28, 33, 32, 26, 27, 37, 15, 54, 62, 60]
+    nm = [25, 31, 35, 26, 26, 36, 16, 49, 56, 56]
+    ci = health.assess_cycle(_cycle_annual(om, nm), ttm_rev=300e9, ttm_opinc=195e9,
+                             ttm_ni=190e9, shares=24e9)
+    assert ci.peak_margin and ci.cyclical and ci.peak_cycle
+    rep = health.assess("X", healthy())
+    assert rep.overall == "ok"
+    rep.cycle = ci
+    px = health.PriceSignal(price=140.0, drawdown=-41, ret_1m=-15, vs_ma200=-29)
+    sig, why = health.dca_signal(rep, px)
+    assert sig == health.DCA_BUY and "puncak siklus" in why
+    assert rep.overall == "ok"          # valuation never turns the business red
+
+
+def test_stable_business_fair_price_not_capped():
+    om = [40, 41, 42, 43, 42, 44, 45, 44, 46, 47]
+    nm = [33, 34, 35, 36, 35, 36, 37, 36, 37, 38]
+    ci = health.assess_cycle(_cycle_annual(om, nm), 300e9, 140e9, 112e9, 7.4e9)
+    assert not ci.peak_cycle
+    pe, basis = ci.pe(400.0)
+    assert basis == "laba normal" and pe < health.PE_RICH
+    rep = health.assess("X", healthy()); rep.cycle = ci
+    sig, _ = health.dca_signal(rep, health.PriceSignal(price=400.0, drawdown=-35, ret_1m=-5, vs_ma200=-10))
+    assert sig == health.DCA_STRONG
+
+
+def test_very_expensive_caps_to_routine():
+    om = [5] * 8 + [10, 12]
+    nm = [3] * 8 + [8, 10]
+    ci = health.assess_cycle(_cycle_annual(om, nm), 100e9, 12e9, 10e9, 1e9)
+    rep = health.assess("X", healthy()); rep.cycle = ci
+    sig, why = health.dca_signal(rep, health.PriceSignal(price=500.0, drawdown=-25, ret_1m=-3, vs_ma200=-5))
+    assert sig == health.DCA_NORMAL and "sangat mahal" in why
+
+
+def test_parse_sec_annual_prefers_latest_restatement():
+    import eps
+    facts = {"facts": {"us-gaap": {"Revenues": {"units": {"USD": [
+        {"start": "2024-01-01", "end": "2024-12-31", "val": 100, "filed": "2025-02-01", "form": "10-K"},
+        {"start": "2024-01-01", "end": "2024-12-31", "val": 110, "filed": "2026-02-01", "form": "10-K"},
+        {"start": "2024-10-01", "end": "2024-12-31", "val": 30, "filed": "2025-02-01", "form": "10-K"},
+    ]}}}}}
+    a = eps.parse_sec_annual(facts)
+    assert list(a["rev"]) == [110]
