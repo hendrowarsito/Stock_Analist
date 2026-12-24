@@ -44,7 +44,7 @@ FLAT_BAND = 2             # |YoY| < 2% is treated as flat, not a decline
 
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
 # Bump whenever check logic/thresholds change: the app uses it as part of the cache key
-RULES_VERSION = "2026-12-24.3"
+RULES_VERSION = "2026-12-24.5"
 
 HEAVY_WARN = 3            # ≥ this many 🟡 (and no 🔴) → "Waspada berat"
 
@@ -144,6 +144,25 @@ def _row(df: pd.DataFrame | None, labels: list[str]) -> pd.Series | None:
                 pass
             return s.sort_index()
     return None
+
+
+def _drop_sparse_periods(df, min_share: float = 0.5):
+    """Drop report columns that are only partly filled (e.g. Yahoo shows a new quarter's
+    revenue before the rest of the statement), so every row covers the same periods."""
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return df
+    counts = df.notna().sum()
+    if counts.max() == 0:
+        return df
+    return df.loc[:, counts >= counts.max() * min_share]
+
+
+def _align(a: pd.Series | None, b: pd.Series | None):
+    """Keep only periods present in both series."""
+    if a is None or b is None:
+        return a, b
+    idx = a.index.intersection(b.index)
+    return a.loc[idx], b.loc[idx]
 
 
 def _ttm(q: pd.Series | None, offset: int = 0) -> float | None:
@@ -247,6 +266,10 @@ def _margin_check(name, num_q, num_a, rev_q, rev_a, warn_pp, red_pp,
                   soften_if_dollars_grow: bool = False) -> Check:
     if num_a is None or rev_a is None:
         return _na(name)
+    num_q, rev_q = _align(num_q, rev_q)
+    num_a, rev_a = _align(num_a, rev_a)
+    if len(rev_a) == 0:
+        return _na(name)
     ref = _ttm(rev_q) or float(rev_a.iloc[-1])
     a = (num_a / rev_a).dropna()
     # ignore years where revenue was < 10% of today's (pre-commercial years distort margins)
@@ -307,7 +330,8 @@ def check_dilution(shares_q, shares_a, dil_q, warn=3, red=7, dil_a=None, dil_sec
     balance-sheet share counts can include issued-but-unvested restricted stock (e.g. CEO awards)."""
     name = "Dilusi Saham"
     chg, src = None, ""
-    if dil_sec is not None and len(dil_sec) >= 2:
+    if dil_sec is not None and len(dil_sec) >= 2 \
+            and (pd.Timestamp.now() - dil_sec.index[-1]).days <= 200:   # ignore stale SEC data
         now = dil_sec.index[-1]
         prev = [d for d in dil_sec.index if abs((now - d).days - 365) <= 20]
         if prev:
@@ -458,6 +482,7 @@ def check_estimate_revisions(eps_trend: pd.DataFrame | None, growth_stage: bool 
 
 def _margin_trend(num_q, num_a, rev_q, rev_a):
     """(current margin %, year-ago margin %, source) — TTM vs prior TTM, else annual."""
+    num_q, rev_q = _align(num_q, rev_q)
     cur, prev = _ttm(num_q), _ttm(num_q, offset=4)
     rc, rp = _ttm(rev_q), _ttm(rev_q, offset=4)
     if None not in (cur, prev, rc, rp) and rc > 0 and rp > 0:
@@ -564,9 +589,8 @@ def fetch_raw(ticker: str, tk=None) -> dict:
 
 def assess(ticker: str, raw: dict) -> HealthReport:
     """Pure function: raw statements → HealthReport."""
-    inc_q, inc_a = raw.get("inc_q"), raw.get("inc_a")
-    bs_q, bs_a = raw.get("bs_q"), raw.get("bs_a")
-    cf_q, cf_a = raw.get("cf_q"), raw.get("cf_a")
+    inc_q, inc_a, bs_q, bs_a, cf_q, cf_a = (
+        _drop_sparse_periods(raw.get(k)) for k in ("inc_q", "inc_a", "bs_q", "bs_a", "cf_q", "cf_a"))
 
     rev_q, rev_a = _row(inc_q, REV_LABELS), _row(inc_a, REV_LABELS)
     fcf_q, fcf_a = _row(cf_q, FCF_LABELS), _row(cf_a, FCF_LABELS)

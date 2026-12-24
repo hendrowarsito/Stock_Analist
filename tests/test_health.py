@@ -250,3 +250,19 @@ def test_eps_revision_sign_flip_shows_absolute_and_caps_in_growth_stage():
     growth = health.check_estimate_revisions(trend, growth_stage=True)
     assert mature.status == "red" and "+0.42 → -0.10" in mature.value
     assert growth.status == "warn"
+
+
+def test_partial_new_quarter_does_not_shift_margins():
+    # NVDA on Streamlit Cloud: Yahoo showed the newest quarter's revenue before the rest
+    # of the statement → revenue TTM used newer quarters than gross profit (75% → 62.5%).
+    raw = healthy()
+    base = by_name(health.assess("X", raw))
+    inc = raw["inc_q"].copy()
+    newest = inc.columns.max() + pd.Timedelta(days=92)
+    col = pd.Series(float("nan"), index=inc.index)
+    col["Total Revenue"] = float(inc.loc["Total Revenue"].max()) * 1.3
+    inc[newest] = col
+    raw["inc_q"] = inc[sorted(inc.columns, reverse=True)]
+    after = by_name(health.assess("X", raw))
+    for name in ("Gross Margin", "Operating Margin"):
+        assert after[name].value == base[name].value, (name, after[name].value, base[name].value)

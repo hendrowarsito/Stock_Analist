@@ -49,29 +49,40 @@ def company_facts(cik: int) -> dict:
     return _get_json(SEC_FACTS_URL.format(cik=cik))
 
 
-def parse_sec_diluted_shares(facts: dict, splits: pd.Series | None = None) -> pd.Series:
-    """Quarterly (3-month) weighted-average basic shares (diluted as fallback), split-adjusted."""
-    gaap = (facts or {}).get("facts", {}).get("us-gaap", {})
-    # Basic, not diluted: in loss quarters diluted == basic (anti-dilution), which makes a
-    # loss year look like a buyback vs a profitable year; basic also excludes unvested awards.
-    rows = None
-    for tag in ("WeightedAverageNumberOfSharesOutstandingBasic",
-                "WeightedAverageNumberOfDilutedSharesOutstanding"):
-        rows = gaap.get(tag, {}).get("units", {}).get("shares")
-        if rows:
-            break
-    if not rows:
-        return pd.Series(dtype=float)
-    df = pd.DataFrame(rows)
-    if not {"start", "end", "val", "filed"}.issubset(df.columns):
+def _sec_quarterly_shares(rows, splits) -> pd.Series:
+    df = pd.DataFrame(rows or [])
+    if df.empty or not {"start", "end", "val", "filed"}.issubset(df.columns):
         return pd.Series(dtype=float)
     for c in ("start", "end", "filed"):
         df[c] = pd.to_datetime(df[c], errors="coerce")
     df = df.dropna(subset=["start", "end", "filed", "val"])
-    df = df[((df["end"] - df["start"]).dt.days >= 70) & ((df["end"] - df["start"]).dt.days <= 110)]
+    days = (df["end"] - df["start"]).dt.days
+    df = df[(days >= 70) & (days <= 110)]
     df = df.sort_values("filed").drop_duplicates("end", keep="last")
     vals = [float(v) * split_factor_after(splits, f) for v, f in zip(df["val"], df["filed"])]
     return pd.Series(vals, index=pd.DatetimeIndex(df["end"])).sort_index()
+
+
+def parse_sec_diluted_shares(facts: dict, splits: pd.Series | None = None) -> pd.Series:
+    """Quarterly (3-month) weighted-average shares, split-adjusted.
+
+    Basic preferred: in loss quarters diluted == basic (anti-dilution), which makes a loss
+    year look like a buyback vs a profitable year; basic also excludes unvested awards.
+    Companies sometimes stop using a tag, so a tag whose data is clearly older loses.
+    """
+    gaap = (facts or {}).get("facts", {}).get("us-gaap", {})
+    series = [_sec_quarterly_shares(gaap.get(tag, {}).get("units", {}).get("shares"), splits)
+              for tag in ("WeightedAverageNumberOfSharesOutstandingBasic",
+                          "WeightedAverageNumberOfDilutedSharesOutstanding",
+                          "WeightedAverageNumberOfShareOutstandingBasicAndDiluted")]
+    series = [x for x in series if len(x)]
+    if not series:
+        return pd.Series(dtype=float)
+    latest = max(x.index[-1] for x in series)
+    for x in series:                      # first (preferred) tag that is up to date
+        if (latest - x.index[-1]).days <= 100:
+            return x
+    return series[0]
 
 
 def load_sec_diluted_shares(ticker: str, splits: pd.Series | None = None) -> pd.Series:
