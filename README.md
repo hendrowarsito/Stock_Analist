@@ -52,7 +52,7 @@ Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
   dan laba operasi pernah anjlok ≥ 40% (bisnis bersiklus), atau P/E laba normal > 35×, sinyal DCA
   dibatasi maksimal 🟢 Zona DCA (⚪ DCA rutin jika > 50× atau puncak siklus + mahal). Cek ini tidak
   mengubah status fundamental, dan tidak dipakai untuk fase growth.
-- **Simulasi DCF 3 skenario** di setiap kartu DCA (owner earnings = laba bersih − SBC, diskonto 10%,
+- **Simulasi DCF 3 skenario** di setiap kartu DCA (owner earnings = laba bersih + amortisasi aset akuisisi setelah pajak − SBC, diskonto 10%,
   terminal 3%): bear (laba kembali ke margin normal, tumbuh 3%), moderat (½ growth acuan, maks 15%),
   bull (growth acuan, maks 30%); growth acuan = min(estimasi revenue analis, CAGR 5 th). Ditampilkan
   juga *implied growth* (growth yang sudah tercermin di harga). Harga > DCF moderat → maksimal Zona DCA;

@@ -760,7 +760,7 @@ if page == "WMA Scanner":
         dcf_mode = st.selectbox(
             "⑥ Valuasi DCF",
             options=["Semua (no filter)", "Harga ≤ DCF Moderat", "Harga ≤ DCF Bull"],
-            help="Simulasi DCF owner earnings (laba bersih − SBC, diskonto 10%, terminal 3%). "
+            help="Simulasi DCF owner earnings (laba bersih + amortisasi aset akuisisi − SBC, diskonto 10%, terminal 3%). "
                  "Saham tanpa DCF (rugi / fase growth / SBC > laba) tidak lolos filter ini."
         )
     with fc5:
@@ -1468,7 +1468,7 @@ if page == "WMA Scanner":
 <b>Health</b> = cek kesehatan fundamental 🟢 Sehat · 🟡 Waspada · 🔴 Rusak (value trap?) &nbsp;·&nbsp;
 <b>Sinyal DCA</b> = gabungan health + penurunan harga &nbsp;·&nbsp;
 <b>Fase</b> = 🚀 Growth (dinilai dari kecukupan growth & tren burn) / 🏛️ Mapan &nbsp;·&nbsp;
-<b>DCF Bear / Moderat / Bull</b> = nilai wajar per saham dari owner earnings (laba bersih − SBC, diskonto 10%, terminal 3%);
+<b>DCF Bear / Moderat / Bull</b> = nilai wajar per saham dari owner earnings (laba bersih + amortisasi aset akuisisi − SBC, diskonto 10%, terminal 3%);
 bear = laba kembali ke margin normal 10 th, moderat = ½ growth acuan (maks 15%), bull = growth acuan (maks 30%) &nbsp;·&nbsp;
 <b>Posisi DCF</b> = 🟢 &lt; Bear / 🟢 Wajar (≤ moderat) / 🟡 &gt; Moderat / 🔴 &gt; Bull &nbsp;·&nbsp;
 <b>Upside DCF Moderat</b> = potensi naik/turun ke nilai skenario moderat &nbsp;·&nbsp;
@@ -1577,7 +1577,7 @@ if not ticker:
                     f"- *Puncak siklus*: margin operasi ≥ median 10 th + {health.PEAK_PP} pp & ≥ {health.PEAK_RATIO}× median, "
                     f"dan laba operasi pernah turun ≥ {-health.CYCLICAL_DROP}% dalam setahun\n"
                     f"- *Mahal*: P/E laba normal > {health.PE_RICH}× (sangat mahal > {health.PE_VERY_RICH}×)\n"
-                    "- *Simulasi DCF* owner earnings (laba bersih − kompensasi saham), diskonto 10%, terminal 3%: "
+                    "- *Simulasi DCF* owner earnings (laba bersih + amortisasi aset akuisisi setelah pajak − kompensasi saham), diskonto 10%, terminal 3%. Amortisasi juga ditambahkan kembali ke margin & laba normal: "
                     "**bear** = laba kembali ke margin median 10 th lalu tumbuh 3%; **moderat** = ½ growth acuan "
                     "(maks 15%) 5 th lalu separuhnya 5 th; **bull** = growth acuan penuh (maks 30%) 5 th lalu separuhnya. "
                     "Growth acuan = yang lebih kecil dari estimasi revenue analis tahun depan dan CAGR revenue 5 th. "

@@ -352,3 +352,16 @@ def test_price_above_bull_caps_to_routine_and_negative_owner_earnings_skips_dcf(
     ci2 = health.assess_cycle(_cycle_annual(om, nm), 300e9, 90e9, 3e9, 10e9, sbc_ttm=5e9)
     assert ci2.dcf(100.0) is None
     assert any("owner earnings" in l for l in ci2.lines(100.0))
+
+
+def test_amortization_added_back_after_tax():
+    om = [10] * 10; nm = [8] * 10
+    ann = _cycle_annual(om, nm)
+    ann["amort"] = [r * 0.06 for r in ann["rev"]]            # 6% of revenue amortization
+    base = health.assess_cycle(_cycle_annual(om, nm), 100e9, 10e9, 8e9, 1e9, sbc_ttm=1e9)
+    adj = health.assess_cycle(ann, 100e9, 10e9, 8e9, 1e9, sbc_ttm=1e9, amort_ttm=6e9)
+    assert abs(adj.owner_earnings - (8e9 + 6e9 * 0.79 - 1e9)) < 1
+    assert abs(adj.norm_net_margin - (8 + 6 * 0.79)) < 1e-6
+    assert abs(adj.margin_median - 16) < 1e-6 and abs(adj.margin_now - 16) < 1e-6
+    assert adj.dcf().bear > base.dcf().bear
+    assert any("amortisasi" in l for l in adj.lines(100.0))

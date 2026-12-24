@@ -97,6 +97,9 @@ ANNUAL_TAGS = {
             "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax"],
     "opinc": ["OperatingIncomeLoss"],
     "ni": ["NetIncomeLoss", "ProfitLoss"],
+    # amortization of acquired intangibles (non-cash, Buffett adds it back to owner earnings)
+    "amort": ["AmortizationOfIntangibleAssets", "AmortizationOfAcquiredIntangibleAssets",
+              "FiniteLivedIntangibleAssetsAmortizationExpense"],
 }
 
 

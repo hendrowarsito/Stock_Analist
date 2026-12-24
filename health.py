@@ -44,7 +44,7 @@ FLAT_BAND = 2             # |YoY| < 2% is treated as flat, not a decline
 
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
 # Bump whenever check logic/thresholds change: the app uses it as part of the cache key
-RULES_VERSION = "2026-12-24.7"
+RULES_VERSION = "2026-12-24.8"
 
 HEAVY_WARN = 3            # ≥ this many 🟡 (and no 🔴) → "Waspada berat"
 
@@ -77,6 +77,8 @@ CYCLICAL_DROP = -40        # net income fell ≥ 40% in one year at least once
 PE_RICH, PE_VERY_RICH = 35, 50   # P/E on normalized earnings
 DCF_R, DCF_TG = 0.10, 0.03       # discount rate, terminal growth
 SBC_LABELS = ["Stock Based Compensation"]
+AMORT_LABELS = ["Amortization Of Intangibles"]
+TAX_RATE = 0.21                  # tax effect on the amortization add-back
 
 
 def _dcf(base: float, growths: list[float], r: float = DCF_R, tg: float = DCF_TG) -> float:
@@ -134,7 +136,8 @@ class CycleInfo:
     net_margin_now: float | None = None
     ttm_rev: float | None = None
     shares: float | None = None
-    owner_earnings: float | None = None    # TTM net income − stock-based compensation
+    owner_earnings: float | None = None    # TTM net income + amortization (after tax) − SBC
+    amort_ttm: float | None = None         # amortization of acquired intangibles, TTM (pre-tax)
     sbc_ttm: float | None = None
     net_cash: float | None = None
     g_analyst: float | None = None         # next-year revenue growth (consensus), %
@@ -222,9 +225,12 @@ class CycleInfo:
             ttm = f", P/E TTM {price / e_now:.0f}×" if e_now and basis == "laba normal" else ""
             tag = (" → sangat mahal" if pe > PE_VERY_RICH else " → mahal" if pe > PE_RICH else "")
             out.append(f"P/E {basis} {pe:.0f}×{ttm}{tag}")
+        if self.amort_ttm and self.ttm_rev and self.amort_ttm >= 0.01 * self.ttm_rev:
+            out.append(f"Laba disesuaikan: + amortisasi aset akuisisi ${self.amort_ttm / 1e9:,.1f}B/th "
+                       f"(non-tunai, setelah pajak {TAX_RATE:.0%})")
         d = self.dcf(price)
         if d is None and self.owner_earnings is not None and self.owner_earnings <= 0:
-            out.append("DCF tidak dihitung: owner earnings (laba bersih − kompensasi saham) "
+            out.append("DCF tidak dihitung: owner earnings (laba bersih + amortisasi − kompensasi saham) "
                        "masih ≤ 0 — laba belum cukup menutup biaya SBC")
         if d:
             out.append(f"DCF/saham: bear ${d.bear:,.0f} · moderat ${d.moderate:,.0f} "
@@ -238,17 +244,27 @@ class CycleInfo:
 
 def assess_cycle(annual: pd.DataFrame | None, ttm_rev, ttm_opinc, ttm_ni, shares,
                  source: str = "SEC 10-K", sbc_ttm=None, net_cash=None,
-                 g_analyst=None) -> CycleInfo | None:
+                 g_analyst=None, amort_ttm=None) -> CycleInfo | None:
     """Pure: annual revenue/opinc/ni history + TTM figures → CycleInfo."""
     if annual is None or not isinstance(annual, pd.DataFrame) or annual.empty or "rev" not in annual:
         return None
     a = annual.dropna(subset=["rev"])
-    a = a[a["rev"] > 0].tail(CYCLE_YEARS)
+    a = a[a["rev"] > 0].tail(CYCLE_YEARS).copy()
     if len(a) < 4:
         return None
+    # add back amortization of acquired intangibles (non-cash; distorts GAAP margins after M&A)
+    am = a["amort"].fillna(0).abs() if "amort" in a else pd.Series(0.0, index=a.index)
+    if "opinc" in a:
+        a["opinc"] = a["opinc"] + am
+    if "ni" in a:
+        a["ni"] = a["ni"] + am * (1 - TAX_RATE)
+    amort_ttm = abs(amort_ttm) if amort_ttm else 0.0
     ci = CycleInfo(years=len(a), source=source, ttm_rev=ttm_rev, shares=shares,
-                   sbc_ttm=sbc_ttm, net_cash=net_cash, g_analyst=g_analyst)
+                   sbc_ttm=sbc_ttm, net_cash=net_cash, g_analyst=g_analyst, amort_ttm=amort_ttm)
+    if ttm_opinc is not None:
+        ttm_opinc = ttm_opinc + amort_ttm
     if ttm_ni is not None:
+        ttm_ni = ttm_ni + amort_ttm * (1 - TAX_RATE)
         ci.owner_earnings = ttm_ni - (sbc_ttm or 0)
     r5 = a["rev"].tail(6)
     if len(r5) >= 4 and r5.iloc[0] > 0:
@@ -885,8 +901,18 @@ def _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q, cf_q=None, cf_a=None,
         annual, src = raw.get("sec_annual"), "SEC 10-K"
         if annual is None or not isinstance(annual, pd.DataFrame) or len(annual.dropna(subset=["rev"])) < 4:
             annual = pd.DataFrame({"rev": rev_a, "opinc": _row(inc_a, OPINC_LABELS),
-                                   "ni": _row(inc_a, NI_LABELS)}) if rev_a is not None else None
+                                   "ni": _row(inc_a, NI_LABELS),
+                                   "amort": _row(cf_a, AMORT_LABELS)}) if rev_a is not None else None
             src = "Yahoo (tahunan)"
+        # fill fiscal years SEC left untagged with Yahoo's annual cash-flow amortization (by year)
+        y_am = _row(cf_a, AMORT_LABELS)
+        if annual is not None and y_am is not None and len(y_am):
+            annual = annual.copy()
+            if "amort" not in annual:
+                annual["amort"] = float("nan")
+            by_year = {d.year: abs(float(v)) for d, v in y_am.items()}
+            annual["amort"] = [v if pd.notna(v) else by_year.get(d.year, float("nan"))
+                               for d, v in zip(annual.index, annual["amort"])]
         opq, rq = _align(_row(inc_q, OPINC_LABELS), rev_q)
         niq, rq2 = _align(ni_q, rev_q)
         ttm_rev = _ttm(rq) or _ttm(rq2) or _ttm(rev_q)
@@ -909,8 +935,14 @@ def _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q, cf_q=None, cf_a=None,
                     g_an = float(est.loc[per, "growth"]) * 100
                     break
         nc = (cash or 0.0) - (debt or 0.0) if cash is not None else None
+        amort = _ttm(_row(cf_q, AMORT_LABELS))
+        if amort is None and annual is not None and "amort" in annual:
+            am_a = annual["amort"].dropna()
+            # latest fiscal year as TTM proxy (amortization schedules move slowly)
+            if len(am_a) and (pd.Timestamp.now() - am_a.index[-1]).days <= 460:
+                amort = float(am_a.iloc[-1])
         return assess_cycle(annual, ttm_rev, _ttm(opq), _ttm(niq), shares, src,
-                            sbc_ttm=sbc, net_cash=nc, g_analyst=g_an)
+                            sbc_ttm=sbc, net_cash=nc, g_analyst=g_an, amort_ttm=amort)
     except Exception:
         return None
 
