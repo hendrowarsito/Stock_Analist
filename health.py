@@ -143,6 +143,21 @@ class CycleInfo:
     g_analyst: float | None = None         # next-year revenue growth (consensus), %
     g_hist: float | None = None            # 5-y revenue CAGR, %
 
+    def value_at(self, g_pct: float, r: float = DCF_R) -> float | None:
+        """Per-share value for growth g% (5 y) then g/2 (5 y), discount r — for sensitivity tables."""
+        oe, sh = self.owner_earnings, self.shares
+        if not oe or oe <= 0 or not sh or r <= DCF_TG:
+            return None
+        g = g_pct / 100
+        return (_dcf(oe, [g] * 5 + [g / 2] * 5, r) + (self.net_cash or 0.0)) / sh
+
+    @property
+    def ni_gaap_ttm(self) -> float | None:
+        """TTM GAAP net income (before the amortization add-back)."""
+        if self.net_margin_now is None or not self.ttm_rev:
+            return None
+        return self.ttm_rev * self.net_margin_now / 100 - (self.amort_ttm or 0) * (1 - TAX_RATE)
+
     def dcf(self, price: float | None = None) -> DcfResult | None:
         """Bear / moderate / bull owner-earnings DCF per share (r=10%, terminal 3%).
 

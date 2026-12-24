@@ -357,6 +357,109 @@ def render_cycle_detail(rep: health.HealthReport, price: float | None):
     st.markdown("\n".join(f"- {l}" for l in lines))
 
 
+def render_dcf_section(rep: health.HealthReport, price: float | None, key: str):
+    """Single-ticker page: 3-scenario DCF, price position, sensitivity and the inputs."""
+    st.markdown("### 💰 Valuasi DCF — 3 skenario")
+    ci = rep.cycle
+    if ci is None:
+        why = ("perusahaan fase growth/belum profitable — nilainya ada di growth masa depan, "
+               "bukan laba sekarang; nilai dari kecukupan growth & tren burn di atas."
+               if rep.stage in ("growth", "stalled") else "data laporan tahunan tidak cukup.")
+        st.info(f"DCF tidak dihitung: {why}")
+        return
+    d = ci.dcf(price)
+    if d is None:
+        st.info("DCF tidak dihitung: owner earnings (laba bersih + amortisasi − kompensasi saham) "
+                "masih ≤ 0 — laba belum cukup menutup biaya SBC, jadi belum ada laba pemilik untuk didiskonto.")
+        return
+
+    kind = ("ok" if price and price <= d.moderate else "warn" if price and price <= d.bull else "red")
+    ui_tiles([
+        ("Harga", f"${price:,.2f}" if price else "–", "info"),
+        ("DCF Bear", f"${d.bear:,.0f}", "na"),
+        ("DCF Moderat", f"${d.moderate:,.0f}", "na"),
+        ("DCF Bull", f"${d.bull:,.0f}", "na"),
+        ("Harga mengasumsikan", f"{d.implied_g:.0f}%/th" if d.implied_g is not None else "–", kind),
+    ])
+    if price:
+        up = (d.moderate / price - 1) * 100
+        ui_banner(kind, f"Harga {d.position(price)}",
+                  f"Potensi ke skenario moderat {up:+.0f}%. Harga saat ini setara laba pemilik tumbuh "
+                  + (f"{d.implied_g:.0f}% per tahun selama 10 tahun." if d.implied_g is not None
+                     else "di luar rentang yang bisa dihitung."))
+
+    # dot plot: one $ axis, scenarios on a neutral track, price as its own mark
+    c_scn = "#338ced" if _dark else "#257de0"
+    track = "#475569" if _dark else "#cbd5e1"
+    pts = [("Bear", d.bear), ("Moderat", d.moderate), ("Bull", d.bull)]
+    xs = [v for _, v in pts] + ([price] if price else [])
+    lo, hi = min(xs), max(xs)
+    pad = (hi - lo) * 0.12 or hi * 0.1
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=[d.bear, d.bull], y=[0, 0], mode="lines",
+                             line=dict(color=track, width=6), hoverinfo="skip", showlegend=False))
+    fig.add_trace(go.Scatter(
+        x=[v for _, v in pts], y=[0] * 3, mode="markers+text",
+        marker=dict(size=14, color=c_scn, line=dict(color=_CARD, width=2)),
+        text=[f"{n}<br>${v:,.0f}" for n, v in pts], textposition="bottom center",
+        textfont=dict(color=_TEXT, size=12),
+        hovertemplate="%{customdata}<extra></extra>",
+        customdata=[f"DCF {n}: ${v:,.0f}/saham" for n, v in pts], showlegend=False))
+    if price:
+        fig.add_trace(go.Scatter(
+            x=[price], y=[0], mode="markers+text",
+            marker=dict(size=16, symbol="diamond", color=_TEXT, line=dict(color=_CARD, width=2)),
+            text=[f"Harga ${price:,.2f}"], textposition="top center",
+            textfont=dict(color=_TEXT, size=12),
+            hovertemplate=f"Harga sekarang: ${price:,.2f}<extra></extra>", showlegend=False))
+    fig.update_layout(
+        height=170, margin=dict(l=10, r=10, t=30, b=10), paper_bgcolor=_CARD, plot_bgcolor=_CARD,
+        font=dict(color=_TEXT, size=12), hoverlabel=dict(bgcolor=_CARD, font_color=_TEXT),
+        xaxis=dict(range=[max(0, lo - pad), hi + pad], tickprefix="$", showgrid=False,
+                   linecolor=track, zeroline=False),
+        yaxis=dict(visible=False, range=[-1, 1]))
+    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False}, key=f"dcf_{key}")
+
+    with st.expander("🧮 Sensitivitas: nilai per saham vs growth & tingkat diskonto"):
+        growths = [0, 5, 10, 15, 20, 25, 30]
+        rates = [0.08, 0.10, 0.12]
+        tbl = pd.DataFrame({f"Diskonto {int(r * 100)}%": [ci.value_at(g, r) for g in growths] for r in rates},
+                           index=[f"{g}% → {g / 2:g}%" for g in growths])
+        tbl.index.name = "Growth 5 th → 5 th berikut"
+
+        def hl(v):
+            if price and pd.notna(v) and v >= price:
+                bg, bd, tx = _tone("ok")
+                return f"background:{bg};color:{tx};font-weight:700"
+            return ""
+        st.dataframe(tbl.style.format(lambda v: f"${v:,.0f}" if pd.notna(v) else "–").map(hl),
+                     use_container_width=True)
+        st.caption("Sel hijau = nilai ≥ harga sekarang (harga terjangkau dengan asumsi itu). "
+                   f"Terminal growth {health.DCF_TG:.0%} untuk semua sel.")
+
+    with st.expander("📋 Asumsi & data yang dipakai"):
+        B = lambda v: (("−" if v < 0 else "") + f"${abs(v) / 1e9:,.2f}B") if v is not None else "–"
+        ni = ci.ni_gaap_ttm
+        am = (ci.amort_ttm or 0) * (1 - health.TAX_RATE)
+        rows = [("Laba bersih TTM (GAAP)", B(ni)),
+                (f"(+) Amortisasi aset akuisisi, setelah pajak {health.TAX_RATE:.0%}", B(am)),
+                ("(−) Kompensasi saham (SBC)", B(-(ci.sbc_ttm or 0))),
+                ("(=) Owner earnings TTM", B(ci.owner_earnings)),
+                ("Kas bersih (kas − utang)", B(ci.net_cash)),
+                ("Jumlah saham", f"{ci.shares / 1e9:,.3f}B" if ci.shares else "–"),
+                ("Estimasi revenue analis tahun depan", f"{ci.g_analyst:+.1f}%" if ci.g_analyst is not None else "–"),
+                ("CAGR revenue 5 tahun", f"{ci.g_hist:+.1f}%" if ci.g_hist is not None else "–"),
+                ("Growth skenario moderat / bull", f"{d.g_moderate:.0f}% / {d.g_bull:.0f}% ({d.basis})"),
+                ("Margin bersih normal (median 10 th, disesuaikan)",
+                 f"{ci.norm_net_margin:.1f}%" if ci.norm_net_margin is not None else "–")]
+        st.table(pd.DataFrame(rows, columns=["Komponen", "Nilai"]).set_index("Komponen"))
+        st.caption(f"Diskonto {health.DCF_R:.0%}, terminal growth {health.DCF_TG:.0%}. "
+                   "Bear: laba kembali ke margin normal 10 th lalu tumbuh 3%/th. "
+                   "Moderat: ½ growth acuan (maks 15%) 5 th, lalu separuhnya 5 th. "
+                   "Bull: growth acuan penuh (maks 30%) 5 th, lalu separuhnya. "
+                   f"Sumber: {ci.source} + Yahoo Finance. Simulasi, bukan nilai pasti.")
+
+
 def render_health_detail(rep: health.HealthReport):
     rows = "".join(
         f'<div class="hm-check"><div class="hm-check-ic">{c.icon}</div><div>'
@@ -2303,7 +2406,7 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
         health_rep = get_health(ticker, health.RULES_VERSION)
     except Exception:
         health_rep = health.HealthReport(ticker)
-    ctx += "\n" + health_rep.to_text() + "\n"
+    ctx += "\n" + health_rep.to_text(float(price) if pd.notna(price) else None) + "\n"
 
     # Header
     st.markdown(f"## {company} ({ticker})")
@@ -2329,6 +2432,8 @@ if st.button(f"🚀 Run Analysis: {ticker}", type="primary", use_container_width
     render_health_detail(health_rep)
     render_cycle_detail(health_rep, get_price_signal(ticker).price)
 
+    render_dcf_section(health_rep, float(price) if pd.notna(price) else None, key="single")
+
     st.markdown("### 📈 Harga vs EPS — 5 tahun")
     render_price_vs_eps(ticker, key="single", allow_toggle=False)
     st.markdown("---")
@@ -2350,6 +2455,9 @@ Analyze the stock data. Cover:
 - Intrinsic value estimate vs current price
 - The FUNDAMENTAL HEALTH checks in the data: for each 🔴/🟡 flag, judge whether it is
   temporary (one-off, cyclical, investment phase) or structural (moat erosion, secular decline)
+- The "Siklus & valuasi" line (normalized earnings, bear/moderate/bull owner-earnings DCF and
+  the growth implied by today's price): say whether that implied growth is realistic for this
+  business and how much margin of safety the price offers
 The investor holds for 10+ years, so weigh durability of the business over near-term noise.
 Be data-driven. End with BULLISH / BEARISH / NEUTRAL verdict.""",
         user=f"Fundamental analysis for {ticker}:\n{ctx}", max_tokens=max_tok)

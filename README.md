@@ -57,6 +57,9 @@ Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
   bull (growth acuan, maks 30%); growth acuan = min(estimasi revenue analis, CAGR 5 th). Ditampilkan
   juga *implied growth* (growth yang sudah tercermin di harga). Harga > DCF moderat → maksimal Zona DCA;
   harga > DCF bull → maksimal DCA rutin.
+- **Halaman analisis satu saham** juga punya bagian *💰 Valuasi DCF*: kotak nilai bear/moderat/bull
+  dan implied growth, grafik posisi harga terhadap ketiga skenario, tabel sensitivitas (growth ×
+  diskonto 8/10/12%), dan rincian owner earnings. Hasil DCF ikut menjadi konteks agen AI.
 
 - **Harga vs EPS 5 tahun** (`eps.py`): satu grafik % kenaikan harga vs % kenaikan EPS
   disetahunkan dari titik awal yang sama (kuartal pertama dengan EPS positif), plus P/E awal vs
