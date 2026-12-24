@@ -107,7 +107,7 @@ streamlit run app.py
 
 ## 📦 Tech Stack
 - **Frontend**: Streamlit
-- **AI**: Claude (claude-sonnet-4-20250514) via Anthropic API
+- **AI**: Claude Sonnet 5.6 (`claude-sonnet-5-6`) via Anthropic API — adaptive thinking, effort low (judge: medium), refusal fallback otomatis
 - **Market Data**: yfinance
 - **Technical Analysis**: pandas_ta
 - **Charts**: Plotly

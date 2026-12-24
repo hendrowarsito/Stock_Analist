@@ -2218,17 +2218,44 @@ def render_chart(hist, ticker):
 
 
 # ── Agent call ────────────────────────────────────────────────────────────────
-def call_agent(client, system: str, user: str, max_tokens: int) -> str:
+AGENT_MODEL = "claude-sonnet-5-6"
+THINKING_ROOM = 8000   # Sonnet 5.6 always thinks; thinking tokens count toward max_tokens
+
+
+def call_agent(client, system: str, user: str, max_tokens: int, effort: str = "low") -> str:
+    """One agent call. `max_tokens` is the intended answer length (Analysis Depth); extra room
+    is added for the model's thinking, and the length target is stated in the prompt."""
+    words = int(max_tokens * 0.7)
     try:
-        msg = client.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=max_tokens,
-            system=system,
+        msg = client.beta.messages.create(
+            model=AGENT_MODEL,
+            max_tokens=max_tokens + THINKING_ROOM,
+            output_config={"effort": effort},
+            # if a safety classifier declines, the API retries on an allowed fallback model
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+            system=f"{system}\n\nKeep your answer to about {words} words or fewer.",
             messages=[{"role": "user", "content": user}],
         )
-        return msg.content[0].text
+    except anthropic.AuthenticationError:
+        return "[Agent error: API key tidak valid — cek Anthropic API Key di sidebar.]"
+    except anthropic.RateLimitError:
+        return "[Agent error: kena rate limit Anthropic — coba lagi sebentar lagi.]"
+    except anthropic.APIStatusError as e:
+        return f"[Agent error {e.status_code}: {e.message}]"
+    except anthropic.APIConnectionError:
+        return "[Agent error: tidak bisa terhubung ke Anthropic API.]"
     except Exception as e:
         return f"[Agent error: {e}]"
+    # content can include thinking blocks — take only the text blocks
+    text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
+    if msg.stop_reason == "refusal":
+        return "[Agent menolak permintaan ini (filter keamanan).]" + (f"\n\n{text}" if text else "")
+    if not text:
+        return f"[Agent tidak menghasilkan jawaban (stop_reason: {msg.stop_reason}).]"
+    if msg.stop_reason == "max_tokens":
+        text += "\n\n_(jawaban terpotong — naikkan Analysis Depth)_"
+    return text
 
 
 # ── Email helpers ─────────────────────────────────────────────────────────────
@@ -2561,7 +2588,7 @@ is the real risk. Review all reports and the bull/bear debate. Structure your ou
 
 Be specific with price levels. Be decisive. No hedging.""",
         user=f"Final decision for {ticker} @ ${price:.2f}:\n{full}",
-        max_tokens=max_tok + 300)
+        max_tokens=max_tok + 300, effort="medium")
     progress.progress(7/7)
     status.empty()
     progress.empty()
@@ -2624,7 +2651,7 @@ Be specific with price levels. Be decisive. No hedging.""",
     st.markdown("---")
     st.caption(
         f"⏱ {datetime.now().strftime('%Y-%m-%d %H:%M')}  ·  "
-        f"Model: claude-sonnet-4-5  ·  Depth: {depth}  ·  "
+        f"Model: {AGENT_MODEL}  ·  Depth: {depth}  ·  "
         f"⚠️ Educational purposes only. Not financial advice."
     )
 
