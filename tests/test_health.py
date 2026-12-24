@@ -298,10 +298,12 @@ def test_stable_business_fair_price_not_capped():
     nm = [33, 34, 35, 36, 35, 36, 37, 36, 37, 38]
     ci = health.assess_cycle(_cycle_annual(om, nm), 300e9, 140e9, 112e9, 7.4e9)
     assert not ci.peak_cycle
-    pe, basis = ci.pe(400.0)
+    price = 230.0                       # ~P/E 16 on normalized earnings, below DCF moderate
+    pe, basis = ci.pe(price)
     assert basis == "laba normal" and pe < health.PE_RICH
+    assert price <= ci.dcf(price).moderate
     rep = health.assess("X", healthy()); rep.cycle = ci
-    sig, _ = health.dca_signal(rep, health.PriceSignal(price=400.0, drawdown=-35, ret_1m=-5, vs_ma200=-10))
+    sig, _ = health.dca_signal(rep, health.PriceSignal(price=price, drawdown=-35, ret_1m=-5, vs_ma200=-10))
     assert sig == health.DCA_STRONG
 
 
@@ -323,3 +325,30 @@ def test_parse_sec_annual_prefers_latest_restatement():
     ]}}}}}
     a = eps.parse_sec_annual(facts)
     assert list(a["rev"]) == [110]
+
+
+def test_dcf_scenarios_ordered_and_implied_growth_roundtrip():
+    om = [30] * 10; nm = [25] * 10
+    ci = health.assess_cycle(_cycle_annual(om, nm), 300e9, 90e9, 75e9, 10e9,
+                             sbc_ttm=5e9, net_cash=20e9, g_analyst=20.0)
+    d = ci.dcf()
+    assert d.bear < d.moderate < d.bull
+    # reference growth = min(analyst 20%, 5-y CAGR 10%) = 10%
+    assert abs(d.g_moderate - 5.0) < 1e-6 and abs(d.g_bull - 10.0) < 1e-6
+    # pricing exactly at the value of a constant 12% growth path implies ~12%
+    price = (health._dcf(70e9, [0.12] * 10) + 20e9) / 10e9
+    assert abs(ci.dcf(price).implied_g - 12.0) < 0.1
+
+
+def test_price_above_bull_caps_to_routine_and_negative_owner_earnings_skips_dcf():
+    om = [30] * 10; nm = [25] * 10
+    ci = health.assess_cycle(_cycle_annual(om, nm), 300e9, 90e9, 75e9, 10e9,
+                             sbc_ttm=5e9, net_cash=0, g_analyst=10.0)
+    d = ci.dcf()
+    rep = health.assess("X", healthy()); rep.cycle = ci
+    px = health.PriceSignal(price=d.bull * 1.2, drawdown=-35, ret_1m=-5, vs_ma200=-10)
+    cap, reasons = health.cycle_risks(ci, px.price)
+    assert cap == health.DCA_NORMAL and any("bull" in r for r in reasons)
+    ci2 = health.assess_cycle(_cycle_annual(om, nm), 300e9, 90e9, 3e9, 10e9, sbc_ttm=5e9)
+    assert ci2.dcf(100.0) is None
+    assert any("owner earnings" in l for l in ci2.lines(100.0))

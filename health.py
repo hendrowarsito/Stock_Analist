@@ -44,7 +44,7 @@ FLAT_BAND = 2             # |YoY| < 2% is treated as flat, not a decline
 
 STATUS_ICON = {"ok": "🟢", "warn": "🟡", "red": "🔴", "na": "⚪"}
 # Bump whenever check logic/thresholds change: the app uses it as part of the cache key
-RULES_VERSION = "2026-12-24.6"
+RULES_VERSION = "2026-12-24.7"
 
 HEAVY_WARN = 3            # ≥ this many 🟡 (and no 🔴) → "Waspada berat"
 
@@ -75,6 +75,39 @@ PEAK_PP = 10               # op. margin ≥ median + 10 pp …
 PEAK_RATIO = 1.3           # … and ≥ 1.3× median → likely near the top of the cycle
 CYCLICAL_DROP = -40        # net income fell ≥ 40% in one year at least once
 PE_RICH, PE_VERY_RICH = 35, 50   # P/E on normalized earnings
+DCF_R, DCF_TG = 0.10, 0.03       # discount rate, terminal growth
+SBC_LABELS = ["Stock Based Compensation"]
+
+
+def _dcf(base: float, growths: list[float], r: float = DCF_R, tg: float = DCF_TG) -> float:
+    """PV of `base` grown by `growths` (one per year) plus a Gordon terminal value."""
+    v, cf = 0.0, base
+    for i, g in enumerate(growths, 1):
+        cf *= 1 + g
+        v += cf / (1 + r) ** i
+    return v + cf * (1 + tg) / (r - tg) / (1 + r) ** len(growths)
+
+
+@dataclass
+class DcfResult:
+    bear: float
+    moderate: float
+    bull: float
+    implied_g: float | None     # constant 10-y growth priced in (%), None without price
+    g_moderate: float           # %
+    g_bull: float               # %
+    basis: str                  # what drove the growth assumption
+
+    def position(self, price: float | None) -> str:
+        if not price:
+            return ""
+        if price <= self.bear:
+            return "di bawah nilai skenario bear — margin of safety besar"
+        if price <= self.moderate:
+            return "antara bear dan moderat — harga wajar dengan margin of safety"
+        if price <= self.bull:
+            return "di atas moderat — harga sudah mengasumsikan growth tinggi"
+        return "di atas skenario bull — mahal bahkan dengan asumsi optimistis"
 
 
 @dataclass
@@ -89,6 +122,49 @@ class CycleInfo:
     net_margin_now: float | None = None
     ttm_rev: float | None = None
     shares: float | None = None
+    owner_earnings: float | None = None    # TTM net income − stock-based compensation
+    sbc_ttm: float | None = None
+    net_cash: float | None = None
+    g_analyst: float | None = None         # next-year revenue growth (consensus), %
+    g_hist: float | None = None            # 5-y revenue CAGR, %
+
+    def dcf(self, price: float | None = None) -> DcfResult | None:
+        """Bear / moderate / bull owner-earnings DCF per share (r=10%, terminal 3%).
+
+        Bear: earnings fall back to the 10-y median margin, then grow 3%/yr.
+        Moderate: half the reference growth (max 15%) for 5 y, then half that for 5 y.
+        Bull: full reference growth (max 30%) for 5 y, then half for 5 y.
+        Reference growth = the lower of consensus next-year revenue growth and 5-y CAGR.
+        """
+        oe, sh = self.owner_earnings, self.shares
+        if not oe or oe <= 0 or not sh:
+            return None
+        cands = [g for g in (self.g_analyst, self.g_hist) if g is not None]
+        ref = min(cands) if cands else 5.0
+        basis = ("min(estimasi analis, CAGR 5 th)" if len(cands) == 2 else
+                 "estimasi analis" if self.g_analyst is not None else
+                 "CAGR 5 th" if self.g_hist is not None else "default 5%")
+        gm = max(0.0, min(ref * 0.5, 15.0)) / 100
+        gb = max(0.0, min(ref, 30.0)) / 100
+        nc = self.net_cash or 0.0
+        norm = (self.ttm_rev * self.norm_net_margin / 100 - (self.sbc_ttm or 0)
+                if self.ttm_rev and self.norm_net_margin and self.norm_net_margin > 0 else None)
+        bear_base = min(oe, norm) if norm and norm > 0 else oe * 0.6
+        per = lambda v: (v + nc) / sh
+        res = DcfResult(
+            bear=per(_dcf(bear_base, [DCF_TG] * 10)),
+            moderate=per(_dcf(oe, [gm] * 5 + [gm / 2] * 5)),
+            bull=per(_dcf(oe, [gb] * 5 + [gb / 2] * 5)),
+            implied_g=None, g_moderate=gm * 100, g_bull=gb * 100, basis=basis)
+        if price:
+            target = price * sh - nc
+            lo, hi = -0.5, 1.5
+            if _dcf(oe, [hi] * 10) >= target:
+                for _ in range(60):
+                    mid = (lo + hi) / 2
+                    lo, hi = (mid, hi) if _dcf(oe, [mid] * 10) < target else (lo, mid)
+                res.implied_g = mid * 100
+        return res
 
     @property
     def peak_margin(self) -> bool:
@@ -134,11 +210,23 @@ class CycleInfo:
             ttm = f", P/E TTM {price / e_now:.0f}×" if e_now and basis == "laba normal" else ""
             tag = (" → sangat mahal" if pe > PE_VERY_RICH else " → mahal" if pe > PE_RICH else "")
             out.append(f"P/E {basis} {pe:.0f}×{ttm}{tag}")
+        d = self.dcf(price)
+        if d is None and self.owner_earnings is not None and self.owner_earnings <= 0:
+            out.append("DCF tidak dihitung: owner earnings (laba bersih − kompensasi saham) "
+                       "masih ≤ 0 — laba belum cukup menutup biaya SBC")
+        if d:
+            out.append(f"DCF/saham: bear ${d.bear:,.0f} · moderat ${d.moderate:,.0f} "
+                       f"(growth {d.g_moderate:.0f}%) · bull ${d.bull:,.0f} (growth {d.g_bull:.0f}%)")
+            if price:
+                ig = f"; harga ini mengasumsikan growth {d.implied_g:.0f}%/th selama 10 th" \
+                    if d.implied_g is not None else ""
+                out.append(f"Harga ${price:,.2f} {d.position(price)}{ig}")
         return out
 
 
 def assess_cycle(annual: pd.DataFrame | None, ttm_rev, ttm_opinc, ttm_ni, shares,
-                 source: str = "SEC 10-K") -> CycleInfo | None:
+                 source: str = "SEC 10-K", sbc_ttm=None, net_cash=None,
+                 g_analyst=None) -> CycleInfo | None:
     """Pure: annual revenue/opinc/ni history + TTM figures → CycleInfo."""
     if annual is None or not isinstance(annual, pd.DataFrame) or annual.empty or "rev" not in annual:
         return None
@@ -146,7 +234,13 @@ def assess_cycle(annual: pd.DataFrame | None, ttm_rev, ttm_opinc, ttm_ni, shares
     a = a[a["rev"] > 0].tail(CYCLE_YEARS)
     if len(a) < 4:
         return None
-    ci = CycleInfo(years=len(a), source=source, ttm_rev=ttm_rev, shares=shares)
+    ci = CycleInfo(years=len(a), source=source, ttm_rev=ttm_rev, shares=shares,
+                   sbc_ttm=sbc_ttm, net_cash=net_cash, g_analyst=g_analyst)
+    if ttm_ni is not None:
+        ci.owner_earnings = ttm_ni - (sbc_ttm or 0)
+    r5 = a["rev"].tail(6)
+    if len(r5) >= 4 and r5.iloc[0] > 0:
+        ci.g_hist = ((float(r5.iloc[-1]) / float(r5.iloc[0])) ** (1 / (len(r5) - 1)) - 1) * 100
     if "opinc" in a:
         om = (a["opinc"] / a["rev"] * 100).dropna()
         if len(om) >= 4:
@@ -768,11 +862,13 @@ def assess(ticker: str, raw: dict) -> HealthReport:
         check_estimate_revisions(raw.get("eps_trend"), growth),
     ]
     # P/E-based valuation only makes sense for profitable (mature) companies
-    rep.cycle = _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q) if stage == "mature" else None
+    rep.cycle = (_cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q, cf_q, cf_a, cash, debt)
+                 if stage == "mature" else None)
     return rep
 
 
-def _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q) -> CycleInfo | None:
+def _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q, cf_q=None, cf_a=None,
+                    cash=None, debt=None) -> CycleInfo | None:
     try:
         annual, src = raw.get("sec_annual"), "SEC 10-K"
         if annual is None or not isinstance(annual, pd.DataFrame) or len(annual.dropna(subset=["rev"])) < 4:
@@ -789,7 +885,20 @@ def _cycle_from_raw(raw, inc_q, inc_a, rev_q, rev_a, ni_q) -> CycleInfo | None:
             if sq is None:
                 sq = _row(inc_a, DIL_SHARES_LABELS)
             shares = float(sq.iloc[-1]) if sq is not None and len(sq) else None
-        return assess_cycle(annual, ttm_rev, _ttm(opq), _ttm(niq), shares, src)
+        sbc = _ttm(_row(cf_q, SBC_LABELS))
+        if sbc is None:
+            sa = _row(cf_a, SBC_LABELS)
+            sbc = float(sa.iloc[-1]) if sa is not None and len(sa) else None
+        g_an = None
+        est = raw.get("rev_est")
+        if isinstance(est, pd.DataFrame) and "growth" in est.columns:
+            for per in ("+1y", "0y"):
+                if per in est.index and not _isnan(est.loc[per, "growth"]):
+                    g_an = float(est.loc[per, "growth"]) * 100
+                    break
+        nc = (cash or 0.0) - (debt or 0.0) if cash is not None else None
+        return assess_cycle(annual, ttm_rev, _ttm(opq), _ttm(niq), shares, src,
+                            sbc_ttm=sbc, net_cash=nc, g_analyst=g_an)
     except Exception:
         return None
 
@@ -879,9 +988,17 @@ def cycle_risks(ci: CycleInfo | None, price: float | None) -> tuple[str | None, 
                        f"{ci.worst_ni_drop:.0f}% di FY{ci.worst_ni_year})")
     if pe and pe > PE_RICH:
         reasons.append(f"valuasi {'sangat ' if pe > PE_VERY_RICH else ''}mahal (P/E {basis} {pe:.0f}×)")
+    d = ci.dcf(price)
+    above_bull = bool(d and price and price > d.bull)
+    above_mod = bool(d and price and price > d.moderate)
+    if above_bull:
+        reasons.append(f"harga di atas DCF skenario bull (${d.bull:,.0f})")
+    elif above_mod:
+        reasons.append(f"harga di atas DCF skenario moderat (${d.moderate:,.0f})")
     if not reasons:
         return None, []
-    severe = (pe is not None and pe > PE_VERY_RICH) or (ci.peak_cycle and pe is not None and pe > PE_RICH)
+    severe = ((pe is not None and pe > PE_VERY_RICH) or (ci.peak_cycle and pe is not None and pe > PE_RICH)
+              or above_bull)
     return (DCA_NORMAL if severe else DCA_BUY), reasons
 
 

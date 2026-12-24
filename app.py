@@ -322,10 +322,27 @@ def _cycle_html(rep: health.HealthReport, px: health.PriceSignal) -> str:
         bits.append(f"P/E {basis} {pe:.0f}×")
     if rep.cycle.peak_cycle:
         bits.append("dekat puncak siklus")
-    if not bits:
+    d = rep.cycle.dcf(px.price)
+    dcf_html = ""
+    if d:
+        kind_d = ("ok" if px.price and px.price <= d.moderate else
+                  "warn" if px.price and px.price <= d.bull else "red")
+        cells = "".join(
+            f'<div class="hm-stat"><div class="hm-stat-l">{lbl}</div>'
+            f'<div class="hm-stat-v" style="font-size:14px">${v:,.0f}</div></div>'
+            for lbl, v in (("DCF Bear", d.bear), ("DCF Moderat", d.moderate), ("DCF Bull", d.bull)))
+        ig = (f" · harga mengasumsikan growth {d.implied_g:.0f}%/th" if d.implied_g is not None else "")
+        bg, bd, tx = _tone(kind_d)
+        dcf_html = (f'<div class="hm-stats" style="margin-top:8px">{cells}</div>'
+                    f'<div style="margin-top:6px;padding:6px 10px;border-radius:10px;font-size:12.5px;'
+                    f'font-weight:600;line-height:1.4;white-space:normal;overflow-wrap:anywhere;'
+                    f'background:{bg};border:1px solid {bd};color:{tx}">'
+                    f'{_esc(d.position(px.price) + ig)}</div>')
+    if not bits and not dcf_html:
         return ""
     kind = "warn" if cap else "na"
-    return f'<div style="margin-top:8px">{_chip("⚖️ " + " · ".join(bits), kind)}</div>'
+    chip = f'<div style="margin-top:8px">{_chip("⚖️ " + " · ".join(bits), kind)}</div>' if bits else ""
+    return chip + dcf_html
 
 
 def render_cycle_detail(rep: health.HealthReport, price: float | None):
@@ -1523,7 +1540,13 @@ if not ticker:
                     f"- *Puncak siklus*: margin operasi ≥ median 10 th + {health.PEAK_PP} pp & ≥ {health.PEAK_RATIO}× median, "
                     f"dan laba operasi pernah turun ≥ {-health.CYCLICAL_DROP}% dalam setahun\n"
                     f"- *Mahal*: P/E laba normal > {health.PE_RICH}× (sangat mahal > {health.PE_VERY_RICH}×)\n"
-                    "- Salah satu → sinyal maksimal 🟢 Zona DCA; sangat mahal, atau puncak siklus + mahal → ⚪ DCA rutin\n"
+                    "- *Simulasi DCF* owner earnings (laba bersih − kompensasi saham), diskonto 10%, terminal 3%: "
+                    "**bear** = laba kembali ke margin median 10 th lalu tumbuh 3%; **moderat** = ½ growth acuan "
+                    "(maks 15%) 5 th lalu separuhnya 5 th; **bull** = growth acuan penuh (maks 30%) 5 th lalu separuhnya. "
+                    "Growth acuan = yang lebih kecil dari estimasi revenue analis tahun depan dan CAGR revenue 5 th. "
+                    "*Implied growth* = growth 10 th yang sudah tercermin di harga saat ini\n"
+                    "- Salah satu (atau harga > DCF moderat) → sinyal maksimal 🟢 Zona DCA; sangat mahal, "
+                    "puncak siklus + mahal, atau harga > DCF bull → ⚪ DCA rutin\n"
                     "- Tidak pernah membuat status fundamental jadi 🔴 — bisnis bagus bisa saja sedang mahal. "
                     "Fase growth tidak dinilai dengan P/E.")
 
