@@ -98,6 +98,18 @@ class DcfResult:
     g_bull: float               # %
     basis: str                  # what drove the growth assumption
 
+    def zone(self, price: float | None) -> str:
+        """Short label for tables."""
+        if not price:
+            return "–"
+        if price <= self.bear:
+            return "🟢 < Bear"
+        if price <= self.moderate:
+            return "🟢 Wajar"
+        if price <= self.bull:
+            return "🟡 > Moderat"
+        return "🔴 > Bull"
+
     def position(self, price: float | None) -> str:
         if not price:
             return ""
@@ -314,7 +326,7 @@ class HealthReport:
         return sorted([c for c in self.checks if c.status in order],
                       key=lambda c: order[c.status])
 
-    def to_text(self) -> str:
+    def to_text(self, price: float | None = None) -> str:
         """Plain-text summary (for LLM context / email)."""
         lines = [f"FUNDAMENTAL HEALTH ({self.ticker}): {self.label}",
                  f"  Stage: {self.stage_label} — {self.stage_reason}"]
@@ -322,7 +334,7 @@ class HealthReport:
             if c.status != "na":
                 lines.append(f"  {c.icon} {c.name}: {c.value} — {c.detail}")
         if self.cycle:
-            lines.append("  Siklus & valuasi: " + "; ".join(self.cycle.lines()))
+            lines.append("  Siklus & valuasi: " + "; ".join(self.cycle.lines(price)))
         return "\n".join(lines)
 
 

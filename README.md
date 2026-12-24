@@ -41,7 +41,9 @@ Untuk portofolio jangka panjang (10+ tahun). Halaman **Portfolio** menampilkan:
   🏛️ *Mapan* dinilai dengan standar profitabilitas biasa; 🐢 *Rugi, growth lambat* (rugi & growth < 20%)
   dinilai dengan standar mapan sehingga FCF/laba negatif dihitung sebagai kelemahan.
 - **WMA Scanner** juga menampilkan kolom Health, Sinyal DCA, Fase & Isu Fundamental, filter ⑤ Fundamental
-  Health, dan peringatan *value trap* untuk saham di entry zone yang fundamentalnya rusak.
+  Health, dan peringatan *value trap* untuk saham di entry zone yang fundamentalnya rusak. Kolom DCF
+  (Posisi DCF, Upside ke DCF Moderat, DCF Bear/Moderat/Bull, Implied Growth) dan filter ⑥ Valuasi DCF
+  (Harga ≤ DCF Moderat / ≤ DCF Bull).
 - **Sinyal DCA**: menggabungkan kesehatan fundamental dengan penurunan harga
   (drawdown dari high 52 minggu, posisi vs MA200, return 1 bulan).
   🟢🟢 DCA Agresif · 🟢 Zona DCA · 🟡 DCA hati-hati · ⚪ DCA rutin · ⛔ Stop DCA.

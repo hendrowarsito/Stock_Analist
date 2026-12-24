@@ -748,7 +748,7 @@ if page == "WMA Scanner":
             help="Rev Growth YoY (%) + FCF Margin (%) ≥ nilai ini. Benchmark SaaS = 40. Set 0 untuk skip."
         )
 
-    fc4, fc5 = st.columns([1, 2])
+    fc4, fc6, fc5 = st.columns([1, 1, 1])
     with fc4:
         health_mode = st.selectbox(
             "⑤ Fundamental Health",
@@ -756,12 +756,21 @@ if page == "WMA Scanner":
             help="Hasil cek kesehatan fundamental (sama dengan Health Monitor di halaman Portfolio). "
                  "Saham 🚀 Fase Growth dinilai dari kecukupan growth & tren burn, bukan FCF negatif."
         )
+    with fc6:
+        dcf_mode = st.selectbox(
+            "⑥ Valuasi DCF",
+            options=["Semua (no filter)", "Harga ≤ DCF Moderat", "Harga ≤ DCF Bull"],
+            help="Simulasi DCF owner earnings (laba bersih − SBC, diskonto 10%, terminal 3%). "
+                 "Saham tanpa DCF (rugi / fase growth / SBC > laba) tidak lolos filter ini."
+        )
     with fc5:
         st.caption("🩺 Setiap saham juga dicek kesehatan fundamentalnya (revenue, margin, FCF/burn, "
-                   "dilusi, utang/runway, revisi estimasi) — scan sedikit lebih lama.")
+                   "dilusi, utang/runway, revisi estimasi) dan disimulasikan DCF bear/moderat/bull "
+                   "— scan sedikit lebih lama.")
 
     active_filters = []
     if health_mode != "Semua (no filter)":      active_filters.append(health_mode)
+    if dcf_mode != "Semua (no filter)":         active_filters.append(dcf_mode)
     if min_cagr > 0:                            active_filters.append(f"CAGR ≥ {min_cagr:.0f}%")
     if cash_debt_mode != "Semua (no filter)":   active_filters.append(cash_debt_mode)
     if min_rule40 > 0:                          active_filters.append(f"Rule of 40 ≥ {min_rule40:.0f}")
@@ -1056,7 +1065,9 @@ if page == "WMA Scanner":
                 h_rep = health.assess(t, health.fetch_raw(t, tk))
             except Exception:
                 h_rep = health.HealthReport(t)
-            dca_sig, dca_why = health.dca_signal(h_rep, health.price_signal(daily["Close"]))
+            px_sig = health.price_signal(daily["Close"])
+            dca_sig, dca_why = health.dca_signal(h_rep, px_sig)
+            dcf = h_rep.cycle.dcf(px_sig.price) if h_rep.cycle else None
 
             all_results.append({
                 "Ticker":             t,
@@ -1065,7 +1076,15 @@ if page == "WMA Scanner":
                 "Fase":               h_rep.stage_label,
                 "Isu Fundamental":    " · ".join(f"{c.icon} {c.name}" for c in h_rep.issues[:3]) or "–",
                 "Sinyal DCA":         dca_sig,
-                "Health Detail":      h_rep.to_text(),
+                "Health Detail":      h_rep.to_text(px_sig.price),
+                "Posisi DCF":         dcf.zone(px_sig.price) if dcf else "–",
+                "Upside DCF Moderat (%)": ((dcf.moderate / px_sig.price - 1) * 100
+                                           if dcf and px_sig.price else None),
+                "DCF Bear":           dcf.bear if dcf else None,
+                "DCF Moderat":        dcf.moderate if dcf else None,
+                "DCF Bull":           dcf.bull if dcf else None,
+                "Implied Growth":     (f"{dcf.implied_g:.0f}%/th" if dcf and dcf.implied_g is not None
+                                       else "–"),
                 "Price":              price,
                 "Daily WMA200":       d_wma,
                 "Weekly WMA200":      w_wma,
@@ -1139,6 +1158,9 @@ if page == "WMA Scanner":
                     df = df[df["Health"] != "red"]
                 elif health_mode == "Hanya 🟢 Sehat" and "Health" in df.columns:
                     df = df[df["Health"] == "ok"]
+                if dcf_mode != "Semua (no filter)" and "DCF Moderat" in df.columns:
+                    col = "DCF Moderat" if dcf_mode == "Harga ≤ DCF Moderat" else "DCF Bull"
+                    df = df[df.apply(lambda r: pd.notna(r[col]) and r["Price"] <= r[col], axis=1)]
                 if min_rule40 > 0 and "R40 (Q)" in df.columns:
                     df = df[df["R40 (Q)"].apply(
                         lambda x: x >= min_rule40 if pd.notna(x) else False
@@ -1193,6 +1215,12 @@ if page == "WMA Scanner":
                         df[col] = df[col].apply(
                             lambda x: f"{x:+.1f}" if pd.notna(x) else "–"
                         )
+                for col in ["DCF Bear", "DCF Moderat", "DCF Bull"]:
+                    if col in df.columns:
+                        df[col] = df[col].apply(lambda x: f"${x:,.0f}" if pd.notna(x) else "–")
+                if "Upside DCF Moderat (%)" in df.columns:
+                    df["Upside DCF Moderat (%)"] = df["Upside DCF Moderat (%)"].apply(
+                        lambda x: f"{x:+.0f}%" if pd.notna(x) else "–")
                 df["Market Cap"]         = df["Market Cap"].apply(
                     lambda x: f"${x/1e9:.1f}B" if x > 0 else "–"
                 )
@@ -1200,6 +1228,8 @@ if page == "WMA Scanner":
                     df["Health"] = df["Health Label"] if "Health Label" in df.columns else df["Health"]
                 cols_show = [
                     "Ticker", "Status", "Health", "Sinyal DCA", "Fase", "Isu Fundamental", "Price",
+                    "Posisi DCF", "Upside DCF Moderat (%)", "DCF Bear", "DCF Moderat", "DCF Bull",
+                    "Implied Growth",
                     "vs Daily (%)", "vs Weekly (%)", "Zone Depth (%)",
                     "Rev CAGR (%)", "Rev Growth Q (%)", "Decel",
                     "Cash/Debt",
@@ -1266,6 +1296,8 @@ if page == "WMA Scanner":
                     return "color:#94a3b8"
                 if "Health" in df_display.columns:
                     styled = styled.map(color_health, subset=["Health"])
+                if "Posisi DCF" in df_display.columns:
+                    styled = styled.map(color_health, subset=["Posisi DCF"])
                 return styled
 
             # ── Quadrant chart ────────────────────────────────────────────────
@@ -1436,6 +1468,11 @@ if page == "WMA Scanner":
 <b>Health</b> = cek kesehatan fundamental 🟢 Sehat · 🟡 Waspada · 🔴 Rusak (value trap?) &nbsp;·&nbsp;
 <b>Sinyal DCA</b> = gabungan health + penurunan harga &nbsp;·&nbsp;
 <b>Fase</b> = 🚀 Growth (dinilai dari kecukupan growth & tren burn) / 🏛️ Mapan &nbsp;·&nbsp;
+<b>DCF Bear / Moderat / Bull</b> = nilai wajar per saham dari owner earnings (laba bersih − SBC, diskonto 10%, terminal 3%);
+bear = laba kembali ke margin normal 10 th, moderat = ½ growth acuan (maks 15%), bull = growth acuan (maks 30%) &nbsp;·&nbsp;
+<b>Posisi DCF</b> = 🟢 &lt; Bear / 🟢 Wajar (≤ moderat) / 🟡 &gt; Moderat / 🔴 &gt; Bull &nbsp;·&nbsp;
+<b>Upside DCF Moderat</b> = potensi naik/turun ke nilai skenario moderat &nbsp;·&nbsp;
+<b>Implied Growth</b> = growth laba 10 th yang sudah tercermin di harga (reverse DCF) &nbsp;·&nbsp;
 <b>Cash/Debt</b> = rasio kas terhadap total utang
 <span style="color:#16a34a;font-weight:700">≥ 2× 🟢</span> &nbsp;
 <span style="color:#d97706;font-weight:700">≥ 1× 🟡</span> &nbsp;
